@@ -46,7 +46,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * FayDrive v1.2.0 — cloud storage pribadi di akun Telegram pengguna sendiri.
+ * FayDrive v1.2.1 — cloud storage pribadi di akun Telegram pengguna sendiri.
  * Glassmorphism, ikon Feather (tanpa emoji), thumbnail, pemutar rapi,
  * unduhan offline di dalam aplikasi, monitor storage, unduh otomatis
  * Wi-Fi/data seluler, edit dokumen (rename/hapus/tentang/suka/pin).
@@ -91,13 +91,14 @@ class MainActivity : Activity() {
     private var screen = "loading"
     private var currentFolder: DriveFolder? = null
     private var files: List<DriveFile> = emptyList()
-    private var lastMessageId = 0L
+    private var folderOffset = ""
     private var hasMore = false
     private var category = "Semua"
     private var query = ""
     private var gridMode = false
     private var filesBox: LinearLayout? = null
     private var mediaOffset = ""
+    private var renderLimit = 80
 
     private data class Transfer(val label: String, var done: Long, var total: Long, val upload: Boolean)
     private val transfers = mutableMapOf<Int, Transfer>()
@@ -350,10 +351,13 @@ class MainActivity : Activity() {
     private fun refreshBanner() {
         val b = banner ?: return
         if (transfers.isEmpty()) { b.visibility = View.GONE; return }
-        bannerText?.text = transfers.values.joinToString("\n") { t ->
+        val shown = transfers.values.take(3).joinToString("\n") { t ->
             val pct = if (t.total > 0) (t.done * 100 / t.total).toInt() else 0
             "${if (t.upload) "Upload" else "Unduh"} ${t.label}: $pct% (${fmtSize(t.done)} / ${fmtSize(t.total)})"
         }
+        bannerText?.text = if (transfers.size > 3)
+            shown + "\n+${transfers.size - 3} transfer lain berjalan…"
+        else shown
         val done = transfers.values.sumOf { it.done }
         val total = transfers.values.sumOf { it.total }
         bannerBar?.progress = if (total > 0) (done * 100 / total).toInt() else 0
@@ -738,7 +742,7 @@ class MainActivity : Activity() {
     private fun openFolder(folder: DriveFolder) {
         currentFolder = folder
         category = "Semua"; query = ""
-        files = emptyList(); lastMessageId = 0; hasMore = false; mediaOffset = ""
+        files = emptyList(); folderOffset = ""; hasMore = false; mediaOffset = ""; renderLimit = 80
         showFolder()
         loadFolderFiles()
     }
@@ -900,10 +904,11 @@ class MainActivity : Activity() {
             }, { err -> toast(err) })
             return
         }
-        TdEngine.loadFiles(folder.chatId, 0, 200, { loaded, lastId, more ->
+        folderOffset = ""
+        TdEngine.loadFiles(folder.chatId, "", 100, { loaded, next, more ->
             if (screen != "folder" || currentFolder?.chatId != folder.chatId) return@loadFiles
             files = loaded
-            lastMessageId = lastId
+            folderOffset = next
             hasMore = more
             renderFilesOnly()
             autoDownloadPass()
@@ -924,10 +929,10 @@ class MainActivity : Activity() {
             }, { err -> toast(err) })
             return
         }
-        TdEngine.loadFiles(folder.chatId, lastMessageId, 200, { loaded, lastId, more ->
+        TdEngine.loadFiles(folder.chatId, folderOffset, 100, { loaded, next, more ->
             val known = files.map { it.messageId }.toSet()
             files = files + loaded.filter { it.messageId !in known }
-            lastMessageId = lastId
+            folderOffset = next
             hasMore = more
             renderFilesOnly()
             autoDownloadPass()
@@ -976,12 +981,21 @@ class MainActivity : Activity() {
                 14f, muted))
             return
         }
+        val shown = visible.take(renderLimit)
         if (gridMode) {
             val grid = GridLayout(this).apply { columnCount = 3 }
-            visible.forEach { f -> grid.addView(gridCell(f)) }
+            shown.forEach { f -> grid.addView(gridCell(f)) }
             box.addView(grid)
         } else {
-            visible.forEach { f -> box.addView(fileRow(f)) }
+            shown.forEach { f -> box.addView(fileRow(f)) }
+        }
+        if (visible.size > shown.size) {
+            box.addView(spacer(6))
+            box.addView(iconBtn("refresh",
+                "Tampilkan lagi (${visible.size - shown.size} tersisa)") {
+                renderLimit += 80
+                renderFilesOnly()
+            })
         }
         if (hasMore && query.isBlank()) {
             box.addView(spacer(6))
@@ -1105,15 +1119,18 @@ class MainActivity : Activity() {
 
     /** Unduh otomatis ala Telegram sesuai pengaturan Wi-Fi/data seluler. */
     private fun autoDownloadPass() {
+        var started = 0
         files.forEach { f ->
+            if (started >= 20) return@forEach
             maybeFetchThumb(f)
             val what = when (f.kind) {
                 DriveFile.Kind.PHOTO -> "photo"
                 DriveFile.Kind.VIDEO -> "video"
                 else -> "file"
             }
-            if (f.localPath == null && offlineEntry(f) == null &&
+            if (currentFolder?.chatId != 0L && f.localPath == null && offlineEntry(f) == null &&
                 !transfers.containsKey(f.fileId) && autoAllowed(what)) {
+                started++
                 startDownload(f, label = displayName(f))
             }
         }
@@ -1818,7 +1835,7 @@ class MainActivity : Activity() {
         screen = "settings"
         val c = content ?: return
         c.removeAllViews()
-        c.addView(header("Pengaturan", "FayDrive v1.2.0") { showHome() })
+        c.addView(header("Pengaturan", "FayDrive v1.2.1") { showHome() })
         c.addView(spacer(8))
 
         val me = TdEngine.me

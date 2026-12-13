@@ -262,11 +262,11 @@ object TdEngine {
                             isAdmin -> "Grup privat kamu"
                             else -> "Grup"
                         },
-                        isCloud = isAdmin)
+                        isCloud = isAdmin || sg.usernames?.editableUsername.isNullOrBlank())
                     if (--pending == 0) finish()
                 }, {
                     ordered[index] = DriveFolder(chat.id, chat.title ?: "Chat", false, 0,
-                        typeLabel = "Grup / Channel")
+                        isGroup = true, typeLabel = "Grup / Channel", isCloud = true)
                     if (--pending == 0) finish()
                 })
             }
@@ -285,24 +285,34 @@ object TdEngine {
 
     // ---------- File ----------
 
-    fun loadFiles(chatId: Long, fromMessageId: Long, limit: Int,
-                  onOk: (List<DriveFile>, Long, Boolean) -> Unit, onError: (String) -> Unit) {
-        // Sisir riwayat per 100 pesan sampai terkumpul cukup file (limit)
-        // atau 10 halaman, supaya file yang ketimbun pesan teks tetap ketemu.
-        val collected = mutableListOf<DriveFile>()
-        fun page(from: Long, pagesLeft: Int) {
-            send(TdApi.GetChatHistory(chatId, from, 0, 100, false), { result ->
-                collected.addAll(result.messages.mapNotNull { toDriveFile(it) })
-                val lastId = result.messages.lastOrNull()?.id ?: 0L
-                val full = result.messages.size >= 100
-                if (full && collected.size < limit && pagesLeft > 1 && lastId != 0L) {
-                    page(lastId, pagesLeft - 1)
-                } else {
-                    onOk(collected, lastId, full)
-                }
-            }, onError)
+    /**
+     * Muat media folder lewat pencarian per jenis, bukan riwayat biasa —
+     * supaya media di dalam TOPIK grup forum (mis. Backup Data Unlimited)
+     * ikut terbaca tanpa harus dipicu upload dulu.
+     * offsetToken: "fromPhotoVideo|fromDocument".
+     */
+    fun loadFiles(chatId: Long, offsetToken: String, limit: Int,
+                  onOk: (List<DriveFile>, String, Boolean) -> Unit, onError: (String) -> Unit) {
+        val parts = offsetToken.split("|")
+        val fromA = parts.getOrElse(0) { "0" }.toLongOrNull() ?: 0L
+        val fromB = parts.getOrElse(1) { "0" }.toLongOrNull() ?: 0L
+        fun search(filter: TdApi.SearchMessagesFilter, from: Long,
+                   done: (List<DriveFile>, Long) -> Unit) {
+            if (from == -1L) { done(emptyList(), -1L); return }
+            send(TdApi.SearchChatMessages(chatId, null, "", null, from, 0, limit, filter),
+                { result ->
+                    val next = if (result.messages.isEmpty()) -1L else result.nextFromMessageId
+                    done(result.messages.mapNotNull { toDriveFile(it) }, next)
+                }, onError)
         }
-        page(fromMessageId, 10)
+        search(TdApi.SearchMessagesFilterPhotoAndVideo(), fromA) { a, nextA ->
+            search(TdApi.SearchMessagesFilterDocument(), fromB) { b, nextB ->
+                val merged = (a + b).distinctBy { it.messageId }
+                    .sortedByDescending { it.date }
+                val more = nextA != -1L || nextB != -1L
+                onOk(merged, "$nextA|$nextB", more)
+            }
+        }
     }
 
     /**
