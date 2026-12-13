@@ -46,7 +46,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * FayDrive v1.1.0 — cloud storage pribadi di akun Telegram pengguna sendiri.
+ * FayDrive v1.1.1 — cloud storage pribadi di akun Telegram pengguna sendiri.
  * Glassmorphism, ikon Feather (tanpa emoji), thumbnail, pemutar rapi,
  * unduhan offline di dalam aplikasi, monitor storage, unduh otomatis
  * Wi-Fi/data seluler, edit dokumen (rename/hapus/tentang/suka/pin).
@@ -137,7 +137,19 @@ class MainActivity : Activity() {
         TdEngine.onMessageContent = { chatId, _ ->
             if (screen == "folder" && currentFolder?.chatId == chatId) loadFolderFiles(keep = true)
         }
+        showLoading("Menyiapkan Telegram…")
         TdEngine.start(this)
+        TdEngine.authState?.let { onAuth(it) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Balik dari aplikasi lain (mis. browser cari api_hash): gambar ulang
+        // layar dari status terakhir supaya tidak kosong/ngehang.
+        if ((content?.childCount ?: 0) == 0 || screen == "loading") {
+            TdEngine.authState?.let { onAuth(it) }
+            TdEngine.start(this)
+        }
     }
 
     override fun onDestroy() {
@@ -455,7 +467,13 @@ class MainActivity : Activity() {
         val idInput = input("api_id (angka)", number = true)
         val hashInput = input("api_hash (32 karakter)")
         Vault.get(this, "api_id")?.let { idInput.setText(it) }
-        c.addView(idInput); c.addView(spacer(10)); c.addView(hashInput); c.addView(spacer(14))
+        c.addView(idInput); c.addView(spacer(10)); c.addView(hashInput); c.addView(spacer(12))
+        c.addView(iconBtn("external", "Buka my.telegram.org") {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://my.telegram.org")))
+            } catch (e: Exception) { toast("Tidak ada browser untuk membuka my.telegram.org") }
+        })
+        c.addView(spacer(12))
         c.addView(primaryBtn("key", "Simpan & lanjut") {
             val id = idInput.text.toString().filter { it.isDigit() }
             val hash = hashInput.text.toString().replace(Regex("\\s"), "").lowercase()
@@ -619,7 +637,7 @@ class MainActivity : Activity() {
         c.addView(actions)
         c.addView(spacer(18))
         c.addView(text("Folder cloud", 17f, ink, true))
-        c.addView(text("Channel & grup privat tempat kamu jadi admin, plus Pesan Tersimpan.", 13f, muted))
+        c.addView(text("Channel & grup privat tempat kamu jadi admin, bot, plus Pesan Tersimpan.", 13f, muted))
         c.addView(spacer(10))
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         listBox.addView(text("Memuat folder…", 14f, muted))
@@ -645,7 +663,7 @@ class MainActivity : Activity() {
                     }
                 }
                 card.addView(IconView(this,
-                    if (folder.isSaved) "bookmark" else "folder", accent, 30))
+                    when { folder.isSaved -> "bookmark"; folder.isBot -> "user"; else -> "folder" }, accent, 30))
                 val col = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -654,6 +672,7 @@ class MainActivity : Activity() {
                 col.addView(text(folder.title, 16f, ink, true))
                 col.addView(text(when {
                     folder.isSaved -> "Pesan Tersimpan • pribadi"
+                    folder.isBot -> "Bot • media dari bot ini"
                     folder.isGroup -> "Grup privat • ${folder.memberCount} anggota"
                     else -> "Channel privat • ${folder.memberCount} anggota"
                 }, 13f, muted))
@@ -703,6 +722,7 @@ class MainActivity : Activity() {
         c.removeAllViews()
         c.addView(header(folder.title, when {
             folder.isSaved -> "Pesan Tersimpan"
+            folder.isBot -> "Bot"
             folder.isGroup -> "Grup privat"
             else -> "Channel privat"
         }) { showHome() })
@@ -1745,7 +1765,7 @@ class MainActivity : Activity() {
         screen = "settings"
         val c = content ?: return
         c.removeAllViews()
-        c.addView(header("Pengaturan", "FayDrive v1.1.0") { showHome() })
+        c.addView(header("Pengaturan", "FayDrive v1.1.1") { showHome() })
         c.addView(spacer(8))
 
         val me = TdEngine.me

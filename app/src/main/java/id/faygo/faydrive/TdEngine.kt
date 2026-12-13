@@ -30,7 +30,7 @@ data class DriveFile(
     enum class Kind { PHOTO, VIDEO, AUDIO, DOCUMENT, ARCHIVE }
 }
 
-data class DriveFolder(val chatId: Long, val title: String, val isSaved: Boolean, val memberCount: Int, val isGroup: Boolean = false)
+data class DriveFolder(val chatId: Long, val title: String, val isSaved: Boolean, val memberCount: Int, val isGroup: Boolean = false, val isBot: Boolean = false)
 
 /**
  * Mesin Telegram (TDLib resmi). Semua komunikasi langsung HP -> server Telegram,
@@ -49,6 +49,7 @@ object TdEngine {
         private set
 
     val chats = ConcurrentHashMap<Long, TdApi.Chat>()
+    val users = ConcurrentHashMap<Long, TdApi.User>()
 
     var onAuthState: ((TdApi.AuthorizationState) -> Unit)? = null
     var onConnection: ((String) -> Unit)? = null
@@ -63,7 +64,15 @@ object TdEngine {
 
     fun start(ctx: Context) {
         appCtx = ctx.applicationContext
-        if (started) return
+        if (started) {
+            // Aplikasi dibuka lagi setelah ditinggal (mis. cari api_hash):
+            // minta status otorisasi lagi supaya layar tidak kosong/ngehang.
+            send(TdApi.GetAuthorizationState(), { state ->
+                authState = state
+                main.post { onAuthState?.invoke(state) }
+            }, { })
+            return
+        }
         started = true
         try { System.loadLibrary("tdjni") } catch (e: Throwable) { /* sudah dimuat */ }
         Client.execute(TdApi.SetLogVerbosityLevel(1))
@@ -91,6 +100,7 @@ object TdEngine {
                 main.post { onConnection?.invoke(connectionText) }
             }
             is TdApi.UpdateNewChat -> chats[update.chat.id] = update.chat
+            is TdApi.UpdateUser -> users[update.user.id] = update.user
             is TdApi.UpdateChatTitle -> chats[update.chatId]?.title = update.title
             is TdApi.UpdateFile -> main.post { onFileUpdate?.invoke(update.file) }
             is TdApi.UpdateMessageSendSucceeded -> main.post { onSendSucceeded?.invoke(update.message) }
@@ -188,15 +198,37 @@ object TdEngine {
             val channelChats = mutableListOf<Pair<TdApi.Chat, Long>>()
             var savedChatId: Long? = null
             for (id in result.chatIds) {
-                val chat = chats[id] ?: continue
-                val type = chat.type
-                if (type is TdApi.ChatTypeSupergroup) {
-                    // Channel DAN grup: cloud pribadi Faygo berbentuk grup
-                    // (mis. "Backup Data Unlimited"), bukan channel.
-                    channelChats.add(chat to type.supergroupId)
+                val chat = chats[id]
+                if (chat == null) {
+                    // Chat belum dikenal lokal: ambil dulu, nanti daftar dimuat ulang.
+                    send(TdApi.GetChat(id), { c -> chats[c.id] = c }, { })
+                    continue
                 }
-                if (type is TdApi.ChatTypePrivate && me != null && type.userId == me!!.id) {
-                    savedChatId = chat.id
+                when (val type = chat.type) {
+                    is TdApi.ChatTypeSupergroup -> {
+                        // Channel DAN grup: cloud pribadi Faygo berbentuk grup
+                        // (mis. "Backup Data Unlimited"), bukan channel.
+                        channelChats.add(chat to type.supergroupId)
+                    }
+                    is TdApi.ChatTypeBasicGroup -> {
+                        // Grup biasa (bukan supergrup) juga folder cloud.
+                        folders.add(DriveFolder(chat.id, chat.title ?: "Grup", false, 0, isGroup = true))
+                    }
+                    is TdApi.ChatTypePrivate -> {
+                        if (me != null && type.userId == me!!.id) {
+                            savedChatId = chat.id
+                        } else {
+                            // Bot (mis. Anonymous) tampil sebagai folder supaya
+                            // media dari bot bisa dibaca.
+                            val user = users[type.userId]
+                            if (user?.type is TdApi.UserTypeBot) {
+                                folders.add(DriveFolder(chat.id, chat.title ?: "Bot", false, 0, isBot = true))
+                            } else if (user == null) {
+                                send(TdApi.GetUser(type.userId), { u -> users[u.id] = u }, { })
+                            }
+                        }
+                    }
+                    else -> { }
                 }
             }
             // Saved Messages selalu ada walau belum pernah dipakai.
