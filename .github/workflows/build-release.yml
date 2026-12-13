@@ -28,16 +28,16 @@ jobs:
 
       - name: Siapkan aset rilis
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk FayDrive-v1.2.1.apk
-          sha256sum FayDrive-v1.2.1.apk > FayDrive-v1.2.1.apk.sha256
-          ls -lh FayDrive-v1.2.1.apk
+          cp app/build/outputs/apk/debug/app-debug.apk FayDrive-v1.2.2.apk
+          sha256sum FayDrive-v1.2.2.apk > FayDrive-v1.2.2.apk.sha256
+          ls -lh FayDrive-v1.2.2.apk
 
-      - name: Terbitkan / perbarui Release v1.2.1
+      - name: Terbitkan / perbarui Release v1.2.2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cat > catatan-rilis.md <<'CATATAN'
-          # FayDrive v1.2.1 ☁️
+          # FayDrive v1.2.2 ☁️
 
           **Telegram kamu, cloud kamu.** Simpan file di channel privat dan
           Pesan Tersimpan akun Telegram kamu sendiri, langsung dari HP.
@@ -51,7 +51,7 @@ jobs:
           - Mode gelap & terang, indikator progres dan status koneksi
 
           ## Cara pasang
-          1. Unduh `FayDrive-v1.2.1.apk` di bawah, pasang di HP Android 8.0+
+          1. Unduh `FayDrive-v1.2.2.apk` di bawah, pasang di HP Android 8.0+
              (64-bit/arm64, contoh vivo 1804).
           2. Buat `api_id` + `api_hash` milikmu di my.telegram.org
              (API development tools), masukkan di aplikasi.
@@ -63,10 +63,10 @@ jobs:
             file sangat penting di tempat lain.
           - Aplikasi independen, tidak berafiliasi dengan Telegram.
           CATATAN
-          if gh release view v1.2.1 >/dev/null 2>&1; then
-            gh release upload v1.2.1 FayDrive-v1.2.1.apk FayDrive-v1.2.1.apk.sha256 --clobber
-            gh release edit v1.2.1 --title "FayDrive v1.2.1" --notes-file catatan-rilis.md
+          if gh release view v1.2.2 >/dev/null 2>&1; then
+            gh release upload v1.2.2 FayDrive-v1.2.2.apk FayDrive-v1.2.2.apk.sha256 --clobber
+            gh release edit v1.2.2 --title "FayDrive v1.2.2" --notes-file catatan-rilis.md
           else
-            gh release create v1.2.1 FayDrive-v1.2.1.apk FayDrive-v1.2.1.apk.sha256 \
-              --title "FayDrive v1.2.1" --notes-file catatan-rilis.md
+            gh release create v1.2.2 FayDrive-v1.2.2.apk FayDrive-v1.2.2.apk.sha256 \
+              --title "FayDrive v1.2.2" --notes-file catatan-rilis.md
           fi
