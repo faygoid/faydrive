@@ -30,7 +30,7 @@ data class DriveFile(
     enum class Kind { PHOTO, VIDEO, AUDIO, DOCUMENT, ARCHIVE }
 }
 
-data class DriveFolder(val chatId: Long, val title: String, val isSaved: Boolean, val memberCount: Int, val isGroup: Boolean = false, val isBot: Boolean = false)
+data class DriveFolder(val chatId: Long, val title: String, val isSaved: Boolean, val memberCount: Int, val isGroup: Boolean = false, val isBot: Boolean = false, val typeLabel: String = "", val isCloud: Boolean = false)
 
 /**
  * Mesin Telegram (TDLib resmi). Semua komunikasi langsung HP -> server Telegram,
@@ -194,72 +194,81 @@ object TdEngine {
 
     private fun collect(onOk: (List<DriveFolder>) -> Unit, onError: (String) -> Unit) {
         send(TdApi.GetChats(TdApi.ChatListMain(), 500), { result ->
-            val folders = mutableListOf<DriveFolder>()
-            val channelChats = mutableListOf<Pair<TdApi.Chat, Long>>()
-            var savedChatId: Long? = null
-            for (id in result.chatIds) {
+            // SEMUA chat tampil seperti di aplikasi Telegram: kontak, bot,
+            // grup, channel, dan Pesan Tersimpan. Media di dalamnya bisa dibaca.
+            val ordered = mutableListOf<DriveFolder?>()
+            val supergroups = mutableListOf<Triple<Int, TdApi.Chat, Long>>()
+            var savedIndex = -1
+            result.chatIds.forEachIndexed { index, id ->
                 val chat = chats[id]
                 if (chat == null) {
-                    // Chat belum dikenal lokal: ambil dulu, nanti daftar dimuat ulang.
                     send(TdApi.GetChat(id), { c -> chats[c.id] = c }, { })
-                    continue
+                    ordered.add(null)
+                    return@forEachIndexed
                 }
                 when (val type = chat.type) {
                     is TdApi.ChatTypeSupergroup -> {
-                        // Channel DAN grup: cloud pribadi Faygo berbentuk grup
-                        // (mis. "Backup Data Unlimited"), bukan channel.
-                        channelChats.add(chat to type.supergroupId)
+                        ordered.add(null)
+                        supergroups.add(Triple(index, chat, type.supergroupId))
                     }
-                    is TdApi.ChatTypeBasicGroup -> {
-                        // Grup biasa (bukan supergrup) juga folder cloud.
-                        folders.add(DriveFolder(chat.id, chat.title ?: "Grup", false, 0, isGroup = true))
-                    }
+                    is TdApi.ChatTypeBasicGroup -> ordered.add(
+                        DriveFolder(chat.id, chat.title ?: "Grup", false, 0,
+                            isGroup = true, typeLabel = "Grup", isCloud = true))
                     is TdApi.ChatTypePrivate -> {
                         if (me != null && type.userId == me!!.id) {
-                            savedChatId = chat.id
+                            savedIndex = index
+                            ordered.add(DriveFolder(chat.id, "Pesan Tersimpan", true, 1,
+                                typeLabel = "Pesan Tersimpan", isCloud = true))
                         } else {
-                            // Bot (mis. Anonymous) tampil sebagai folder supaya
-                            // media dari bot bisa dibaca.
                             val user = users[type.userId]
-                            if (user?.type is TdApi.UserTypeBot) {
-                                folders.add(DriveFolder(chat.id, chat.title ?: "Bot", false, 0, isBot = true))
-                            } else if (user == null) {
+                            val isBot = user?.type is TdApi.UserTypeBot
+                            if (user == null) {
                                 send(TdApi.GetUser(type.userId), { u -> users[u.id] = u }, { })
                             }
+                            ordered.add(DriveFolder(chat.id, chat.title ?: "Chat", false, 0,
+                                isBot = isBot,
+                                typeLabel = if (isBot) "Bot" else "Kontak",
+                                isCloud = isBot))
                         }
                     }
-                    else -> { }
+                    is TdApi.ChatTypeSecret -> ordered.add(
+                        DriveFolder(chat.id, chat.title ?: "Chat rahasia", false, 0,
+                            typeLabel = "Chat rahasia"))
+                    else -> ordered.add(null)
                 }
             }
-            // Saved Messages selalu ada walau belum pernah dipakai.
             val finish: () -> Unit = {
-                val sorted = folders.sortedWith(
-                    compareByDescending<DriveFolder> { it.isSaved }.thenBy { it.title.lowercase() }
+                val all = ordered.filterNotNull()
+                // Urutan: Pesan Tersimpan, folder cloud (grup/channel admin, bot),
+                // lalu chat lain sesuai urutan terakhir aktif di Telegram.
+                val sorted = all.sortedWith(
+                    compareByDescending<DriveFolder> { it.isSaved }
+                        .thenByDescending { it.isCloud }
                 )
                 onOk(sorted)
             }
-            val addSaved: () -> Unit = {
-                if (savedChatId != null) {
-                    folders.add(0, DriveFolder(savedChatId!!, "Pesan Tersimpan", true, 1))
-                    finish()
-                } else if (me != null) {
-                    send(TdApi.CreatePrivateChat(me!!.id, false), { chat ->
-                        chats[chat.id] = chat
-                        folders.add(0, DriveFolder(chat.id, "Pesan Tersimpan", true, 1))
-                        finish()
-                    }, { finish() })
-                } else finish()
-            }
-            if (channelChats.isEmpty()) { addSaved(); return@send }
-            var pending = channelChats.size
-            for ((chat, sgId) in channelChats) {
+            if (supergroups.isEmpty()) { finish(); return@send }
+            var pending = supergroups.size
+            for ((index, chat, sgId) in supergroups) {
                 send(TdApi.GetSupergroup(sgId), { sg ->
                     val isAdmin = sg.status is TdApi.ChatMemberStatusCreator ||
                         sg.status is TdApi.ChatMemberStatusAdministrator
-                    if (isAdmin) folders.add(DriveFolder(chat.id, chat.title ?: "Folder", false,
-                        sg.memberCount, isGroup = !sg.isChannel))
-                    if (--pending == 0) addSaved()
-                }, { if (--pending == 0) addSaved() })
+                    ordered[index] = DriveFolder(
+                        chat.id, chat.title ?: "Chat", false, sg.memberCount,
+                        isGroup = !sg.isChannel,
+                        typeLabel = when {
+                            sg.isChannel && isAdmin -> "Channel privat kamu"
+                            sg.isChannel -> "Channel"
+                            isAdmin -> "Grup privat kamu"
+                            else -> "Grup"
+                        },
+                        isCloud = isAdmin)
+                    if (--pending == 0) finish()
+                }, {
+                    ordered[index] = DriveFolder(chat.id, chat.title ?: "Chat", false, 0,
+                        typeLabel = "Grup / Channel")
+                    if (--pending == 0) finish()
+                })
             }
         }, onError)
     }

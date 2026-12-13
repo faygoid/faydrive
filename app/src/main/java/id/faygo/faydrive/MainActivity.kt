@@ -46,7 +46,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * FayDrive v1.1.1 — cloud storage pribadi di akun Telegram pengguna sendiri.
+ * FayDrive v1.2.0 — cloud storage pribadi di akun Telegram pengguna sendiri.
  * Glassmorphism, ikon Feather (tanpa emoji), thumbnail, pemutar rapi,
  * unduhan offline di dalam aplikasi, monitor storage, unduh otomatis
  * Wi-Fi/data seluler, edit dokumen (rename/hapus/tentang/suka/pin).
@@ -636,51 +636,72 @@ class MainActivity : Activity() {
         }
         c.addView(actions)
         c.addView(spacer(18))
-        c.addView(text("Folder cloud", 17f, ink, true))
-        c.addView(text("Channel & grup privat tempat kamu jadi admin, bot, plus Pesan Tersimpan.", 13f, muted))
+        c.addView(text("Semua chat & folder", 17f, ink, true))
+        c.addView(text("Semua chat Telegram kamu: Pesan Tersimpan, grup & channel cloud, bot, kontak. Media di dalamnya bisa dibaca semua.", 13f, muted))
+        c.addView(spacer(10))
+        val chatSearch = input("Cari chat, grup, channel, bot…")
+        c.addView(chatSearch)
         c.addView(spacer(10))
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        listBox.addView(text("Memuat folder…", 14f, muted))
+        listBox.addView(text("Memuat chat…", 14f, muted))
         c.addView(listBox)
+        var allFolders: List<DriveFolder> = emptyList()
+        fun renderFolders() {
+            val q = chatSearch.text.toString().trim().lowercase()
+            val shown = if (q.isBlank()) allFolders
+                else allFolders.filter { it.title.lowercase().contains(q) }
+            listBox.removeAllViews()
+            if (shown.isEmpty()) {
+                listBox.addView(text("Tidak ada chat yang cocok.", 14f, muted))
+                return
+            }
+            shown.forEach { folder -> listBox.addView(folderCard(folder)) }
+        }
+        chatSearch.addTextChangedListener(object : android.text.TextWatcher {
+            override fun afterTextChanged(s: android.text.Editable?) { renderFolders() }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {}
+        })
 
         TdEngine.loadFolders({ folders ->
             if (screen != "home") return@loadFolders
-            listBox.removeAllViews()
-            if (folders.isEmpty()) {
-                listBox.addView(text("Belum ada folder. Buat folder baru di atas.", 14f, muted))
-            }
-            folders.forEach { folder ->
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = glass(20f, 40)
-                    setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
-                    isClickable = true
-                    setOnClickListener { openFolder(folder) }
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(10f)
-                    }
-                }
-                card.addView(IconView(this,
-                    when { folder.isSaved -> "bookmark"; folder.isBot -> "user"; else -> "folder" }, accent, 30))
-                val col = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    setPadding(dp(14f), 0, 0, 0)
-                }
-                col.addView(text(folder.title, 16f, ink, true))
-                col.addView(text(when {
-                    folder.isSaved -> "Pesan Tersimpan • pribadi"
-                    folder.isBot -> "Bot • media dari bot ini"
-                    folder.isGroup -> "Grup privat • ${folder.memberCount} anggota"
-                    else -> "Channel privat • ${folder.memberCount} anggota"
-                }, 13f, muted))
-                card.addView(col)
-                card.addView(IconView(this, "chevron-right", muted, 22))
-                listBox.addView(card)
-            }
+            allFolders = folders
+            renderFolders()
         }, { err -> toast(err) })
+    }
+
+    private fun folderCard(folder: DriveFolder): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = glass(20f, 40)
+            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+            isClickable = true
+            setOnClickListener { openFolder(folder) }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10f)
+            }
+        }
+        card.addView(IconView(this,
+            when { folder.isSaved -> "bookmark"; folder.isBot -> "user"; else -> "folder" },
+            accent, 30))
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(dp(14f), 0, 0, 0)
+        }
+        col.addView(text(folder.title, 16f, ink, true).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        col.addView(text(
+            folder.typeLabel.ifBlank { "Chat" } +
+            if (folder.memberCount > 1) " • ${folder.memberCount} anggota" else "",
+            13f, muted))
+        card.addView(col)
+        card.addView(IconView(this, "chevron-right", muted, 22))
+        return card
     }
 
     private fun showCreateFolder() {
@@ -720,12 +741,7 @@ class MainActivity : Activity() {
         screen = "folder"
         val c = content ?: return
         c.removeAllViews()
-        c.addView(header(folder.title, when {
-            folder.isSaved -> "Pesan Tersimpan"
-            folder.isBot -> "Bot"
-            folder.isGroup -> "Grup privat"
-            else -> "Channel privat"
-        }) { showHome() })
+        c.addView(header(folder.title, folder.typeLabel.ifBlank { "Chat" }) { showHome() })
         c.addView(spacer(12))
 
         val searchRow = LinearLayout(this).apply {
@@ -1765,7 +1781,7 @@ class MainActivity : Activity() {
         screen = "settings"
         val c = content ?: return
         c.removeAllViews()
-        c.addView(header("Pengaturan", "FayDrive v1.1.1") { showHome() })
+        c.addView(header("Pengaturan", "FayDrive v1.2.0") { showHome() })
         c.addView(spacer(8))
 
         val me = TdEngine.me
