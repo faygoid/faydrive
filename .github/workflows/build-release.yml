@@ -1,0 +1,72 @@
+name: Build & Rilis FayDrive
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.2'
+
+      - name: Build APK
+        run: gradle assembleDebug --console=plain
+
+      - name: Siapkan aset rilis
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk FayDrive-v1.0.0.apk
+          sha256sum FayDrive-v1.0.0.apk > FayDrive-v1.0.0.apk.sha256
+          ls -lh FayDrive-v1.0.0.apk
+
+      - name: Terbitkan / perbarui Release v1.0.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > catatan-rilis.md <<'CATATAN'
+          # FayDrive v1.0.0 ☁️
+
+          **Telegram kamu, cloud kamu.** Simpan file di channel privat dan
+          Pesan Tersimpan akun Telegram kamu sendiri, langsung dari HP.
+
+          ## Yang bisa dilakukan versi ini
+          - Login akun Telegram sendiri (nomor HP + kode verifikasi + 2FA)
+          - Folder dari channel privat tempat kamu admin + Pesan Tersimpan
+          - Buat folder baru, upload (banyak file sekaligus), unduh ke HP
+          - Preview foto, video, audio, PDF, dan teks di dalam aplikasi
+          - Cari file, filter per jenis, tampilan daftar/kotak, hapus file
+          - Mode gelap & terang, indikator progres dan status koneksi
+
+          ## Cara pasang
+          1. Unduh `FayDrive-v1.0.0.apk` di bawah, pasang di HP Android 8.0+
+             (64-bit/arm64, contoh vivo 1804).
+          2. Buat `api_id` + `api_hash` milikmu di my.telegram.org
+             (API development tools), masukkan di aplikasi.
+          3. Login nomor HP + kode verifikasi. Selesai, mulai upload.
+
+          ## Peringatan
+          - Batas per file 2 GB (4 GB dengan Telegram Premium), sesuai aturan Telegram.
+          - Pakai akunmu sendiri, patuhi aturan Telegram, dan tetap cadangkan
+            file sangat penting di tempat lain.
+          - Aplikasi independen, tidak berafiliasi dengan Telegram.
+          CATATAN
+          if gh release view v1.0.0 >/dev/null 2>&1; then
+            gh release upload v1.0.0 FayDrive-v1.0.0.apk FayDrive-v1.0.0.apk.sha256 --clobber
+            gh release edit v1.0.0 --title "FayDrive v1.0.0" --notes-file catatan-rilis.md
+          else
+            gh release create v1.0.0 FayDrive-v1.0.0.apk FayDrive-v1.0.0.apk.sha256 \
+              --title "FayDrive v1.0.0" --notes-file catatan-rilis.md
+          fi
