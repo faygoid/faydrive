@@ -305,6 +305,40 @@ object TdEngine {
         page(fromMessageId, 10)
     }
 
+    /**
+     * Semua media dari seluruh akun Telegram (gambar, video, file) —
+     * tanpa chat teks dan tanpa daftar kontak.
+     */
+    fun loadAllMedia(query: String, category: String, offset: String,
+                     onOk: (List<DriveFile>, String) -> Unit, onError: (String) -> Unit) {
+        fun search(filter: TdApi.SearchMessagesFilter, off: String,
+                   done: (List<DriveFile>, String) -> Unit) {
+            send(TdApi.SearchMessages(null, query, off, 100, filter, null, 0, 0),
+                { result ->
+                    done(result.messages.mapNotNull { toDriveFile(it) }, result.nextOffset ?: "")
+                }, onError)
+        }
+        when (category) {
+            "Foto" -> search(TdApi.SearchMessagesFilterPhoto(), offset, onOk)
+            "Video" -> search(TdApi.SearchMessagesFilterVideo(), offset, onOk)
+            "Dokumen", "Arsip", "Audio" -> search(TdApi.SearchMessagesFilterDocument(), offset, onOk)
+            else -> {
+                // Semua: gambar+video digabung dengan file/dokumen.
+                val offParts = offset.split("|")
+                val offA = offParts.getOrElse(0) { "" }
+                val offB = offParts.getOrElse(1) { "" }
+                search(TdApi.SearchMessagesFilterPhotoAndVideo(), offA) { a, nextA ->
+                    search(TdApi.SearchMessagesFilterDocument(), offB) { b, nextB ->
+                        val merged = (a + b).distinctBy { it.chatId to it.messageId }
+                            .sortedByDescending { it.date }
+                        val next = if (nextA.isBlank() && nextB.isBlank()) "" else "$nextA|$nextB"
+                        onOk(merged, next)
+                    }
+                }
+            }
+        }
+    }
+
     fun searchFiles(chatId: Long, query: String,
                     onOk: (List<DriveFile>) -> Unit, onError: (String) -> Unit) {
         send(

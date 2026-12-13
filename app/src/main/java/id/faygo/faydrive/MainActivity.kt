@@ -97,6 +97,7 @@ class MainActivity : Activity() {
     private var query = ""
     private var gridMode = false
     private var filesBox: LinearLayout? = null
+    private var mediaOffset = ""
 
     private data class Transfer(val label: String, var done: Long, var total: Long, val upload: Boolean)
     private val transfers = mutableMapOf<Int, Transfer>()
@@ -636,10 +637,15 @@ class MainActivity : Activity() {
         }
         c.addView(actions)
         c.addView(spacer(18))
-        c.addView(text("Semua chat & folder", 17f, ink, true))
-        c.addView(text("Semua chat Telegram kamu: Pesan Tersimpan, grup & channel cloud, bot, kontak. Media di dalamnya bisa dibaca semua.", 13f, muted))
+        c.addView(primaryBtn("image", "Semua Media — gambar, video, file") {
+            openFolder(DriveFolder(0, "Semua Media", false, 0,
+                typeLabel = "Semua media dari Telegram kamu", isCloud = true))
+        })
+        c.addView(spacer(16))
+        c.addView(text("Folder cloud", 17f, ink, true))
+        c.addView(text("Folder cloud kamu saja. Semua gambar, video, dan file dari seluruh Telegram ada di tombol Semua Media.", 13f, muted))
         c.addView(spacer(10))
-        val chatSearch = input("Cari chat, grup, channel, bot…")
+        val chatSearch = input("Cari folder cloud…")
         c.addView(chatSearch)
         c.addView(spacer(10))
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -648,8 +654,9 @@ class MainActivity : Activity() {
         var allFolders: List<DriveFolder> = emptyList()
         fun renderFolders() {
             val q = chatSearch.text.toString().trim().lowercase()
-            val shown = if (q.isBlank()) allFolders
-                else allFolders.filter { it.title.lowercase().contains(q) }
+            val cloudOnly = allFolders.filter { it.isSaved || it.isCloud }
+            val shown = if (q.isBlank()) cloudOnly
+                else cloudOnly.filter { it.title.lowercase().contains(q) }
             listBox.removeAllViews()
             if (shown.isEmpty()) {
                 listBox.addView(text("Tidak ada chat yang cocok.", 14f, muted))
@@ -731,7 +738,7 @@ class MainActivity : Activity() {
     private fun openFolder(folder: DriveFolder) {
         currentFolder = folder
         category = "Semua"; query = ""
-        files = emptyList(); lastMessageId = 0; hasMore = false
+        files = emptyList(); lastMessageId = 0; hasMore = false; mediaOffset = ""
         showFolder()
         loadFolderFiles()
     }
@@ -780,7 +787,10 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     rightMargin = dp(6f)
                 }
-                setOnClickListener { category = cat; showFolder(); renderFilesOnly() }
+                setOnClickListener {
+                    category = cat; showFolder()
+                    if (currentFolder?.chatId == 0L) loadFolderFiles() else renderFilesOnly()
+                }
             }
             chips.addView(chip)
         }
@@ -795,7 +805,9 @@ class MainActivity : Activity() {
         filesBox = box
         c.addView(box)
         c.addView(spacer(14))
-        c.addView(primaryBtn("upload", "Upload file ke folder ini") { pickFiles() })
+        if (folder.chatId != 0L) {
+            c.addView(primaryBtn("upload", "Upload file ke folder ini") { pickFiles() })
+        }
     }
 
     /** Monitor storage: kapsul warna-warni, kategori terbesar di atas. */
@@ -876,6 +888,18 @@ class MainActivity : Activity() {
     private fun loadFolderFiles(keep: Boolean = false) {
         val folder = currentFolder ?: return
         if (!keep) renderFilesOnly(loading = true)
+        if (folder.chatId == 0L) {
+            mediaOffset = ""
+            TdEngine.loadAllMedia(query, category, "", { loaded, next ->
+                if (screen != "folder" || currentFolder?.chatId != 0L) return@loadAllMedia
+                files = loaded
+                mediaOffset = next
+                hasMore = next.isNotBlank()
+                renderFilesOnly()
+                autoDownloadPass()
+            }, { err -> toast(err) })
+            return
+        }
         TdEngine.loadFiles(folder.chatId, 0, 200, { loaded, lastId, more ->
             if (screen != "folder" || currentFolder?.chatId != folder.chatId) return@loadFiles
             files = loaded
@@ -888,6 +912,18 @@ class MainActivity : Activity() {
 
     private fun loadMoreFiles() {
         val folder = currentFolder ?: return
+        if (folder.chatId == 0L) {
+            if (mediaOffset.isBlank()) return
+            TdEngine.loadAllMedia(query, category, mediaOffset, { loaded, next ->
+                val known = files.map { it.chatId to it.messageId }.toSet()
+                files = files + loaded.filter { (it.chatId to it.messageId) !in known }
+                mediaOffset = next
+                hasMore = next.isNotBlank()
+                renderFilesOnly()
+                autoDownloadPass()
+            }, { err -> toast(err) })
+            return
+        }
         TdEngine.loadFiles(folder.chatId, lastMessageId, 200, { loaded, lastId, more ->
             val known = files.map { it.messageId }.toSet()
             files = files + loaded.filter { it.messageId !in known }
@@ -900,6 +936,7 @@ class MainActivity : Activity() {
 
     private fun searchInFolder() {
         val folder = currentFolder ?: return
+        if (folder.chatId == 0L) { loadFolderFiles(); return }
         renderFilesOnly(loading = true)
         TdEngine.searchFiles(folder.chatId, query, { loaded ->
             files = loaded
