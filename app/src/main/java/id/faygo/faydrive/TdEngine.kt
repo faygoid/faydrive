@@ -27,7 +27,7 @@ data class DriveFile(
     enum class Kind { PHOTO, VIDEO, AUDIO, DOCUMENT, ARCHIVE }
 }
 
-data class DriveFolder(val chatId: Long, val title: String, val isSaved: Boolean, val memberCount: Int)
+data class DriveFolder(val chatId: Long, val title: String, val isSaved: Boolean, val memberCount: Int, val isGroup: Boolean = false)
 
 /**
  * Mesin Telegram (TDLib resmi). Semua komunikasi langsung HP -> server Telegram,
@@ -123,7 +123,7 @@ object TdEngine {
             m.contains("PASSWORD_HASH_INVALID") -> "Password verifikasi dua langkah salah."
             m.contains("FLOOD_WAIT") -> "Terlalu sering mencoba. Tunggu sebentar lalu coba lagi."
             m.contains("API_ID_INVALID") || m.contains("API_HASH_INVALID") ->
-                "api_id / api_hash tidak cocok. Cek lagi di my.telegram.org."
+                "api_id / api_hash tidak cocok ($m). Cek lagi di my.telegram.org — pastikan api_id dan api_hash dari aplikasi yang sama, api_hash 32 karakter."
             else -> m
         }
     }
@@ -181,7 +181,9 @@ object TdEngine {
             for (id in result.chatIds) {
                 val chat = chats[id] ?: continue
                 val type = chat.type
-                if (type is TdApi.ChatTypeSupergroup && type.isChannel) {
+                if (type is TdApi.ChatTypeSupergroup) {
+                    // Channel DAN grup: cloud pribadi Faygo berbentuk grup
+                    // (mis. "Backup Data Unlimited"), bukan channel.
                     channelChats.add(chat to type.supergroupId)
                 }
                 if (type is TdApi.ChatTypePrivate && me != null && type.userId == me!!.id) {
@@ -213,7 +215,8 @@ object TdEngine {
                 send(TdApi.GetSupergroup(sgId), { sg ->
                     val isAdmin = sg.status is TdApi.ChatMemberStatusCreator ||
                         sg.status is TdApi.ChatMemberStatusAdministrator
-                    if (isAdmin) folders.add(DriveFolder(chat.id, chat.title ?: "Channel", false, sg.memberCount))
+                    if (isAdmin) folders.add(DriveFolder(chat.id, chat.title ?: "Folder", false,
+                        sg.memberCount, isGroup = !sg.isChannel))
                     if (--pending == 0) addSaved()
                 }, { if (--pending == 0) addSaved() })
             }
@@ -234,12 +237,22 @@ object TdEngine {
 
     fun loadFiles(chatId: Long, fromMessageId: Long, limit: Int,
                   onOk: (List<DriveFile>, Long, Boolean) -> Unit, onError: (String) -> Unit) {
-        send(TdApi.GetChatHistory(chatId, fromMessageId, 0, limit, false), { result ->
-            val files = result.messages.mapNotNull { toDriveFile(it) }
-            val lastId = result.messages.lastOrNull()?.id ?: 0L
-            val hasMore = result.messages.size >= limit
-            onOk(files, lastId, hasMore)
-        }, onError)
+        // Sisir riwayat per 100 pesan sampai terkumpul cukup file (limit)
+        // atau 10 halaman, supaya file yang ketimbun pesan teks tetap ketemu.
+        val collected = mutableListOf<DriveFile>()
+        fun page(from: Long, pagesLeft: Int) {
+            send(TdApi.GetChatHistory(chatId, from, 0, 100, false), { result ->
+                collected.addAll(result.messages.mapNotNull { toDriveFile(it) })
+                val lastId = result.messages.lastOrNull()?.id ?: 0L
+                val full = result.messages.size >= 100
+                if (full && collected.size < limit && pagesLeft > 1 && lastId != 0L) {
+                    page(lastId, pagesLeft - 1)
+                } else {
+                    onOk(collected, lastId, full)
+                }
+            }, onError)
+        }
+        page(fromMessageId, 10)
     }
 
     fun searchFiles(chatId: Long, query: String,

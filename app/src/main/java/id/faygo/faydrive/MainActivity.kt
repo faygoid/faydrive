@@ -240,9 +240,13 @@ class MainActivity : Activity() {
         }
         col.addView(space(20))
         col.addView(primaryButton("Lanjut") {
-            val id = idInput.text.toString().trim().toIntOrNull()
-            val hash = hashInput.text.toString().trim()
-            if (id == null || hash.length < 10) { toast("api_id harus angka dan api_hash harus lengkap ya."); return@primaryButton }
+            val id = idInput.text.toString().trim().filter { it.isDigit() }.toIntOrNull()
+            val hash = hashInput.text.toString().trim().replace(" ", "").replace("\n", "").lowercase()
+            if (id == null) { toast("api_id harus angka ya, contoh 12345678."); return@primaryButton }
+            if (!hash.matches(Regex("[0-9a-f]{32}"))) {
+                toast("api_hash harus 32 karakter huruf kecil+angka. Yang kamu masukkan ${hash.length} karakter — cek lagi copy-nya dari my.telegram.org ya.")
+                return@primaryButton
+            }
             Vault.put(this, "api_id", id.toString())
             Vault.put(this, "api_hash", hash)
             showLoading("Menghubungkan ke Telegram…")
@@ -269,12 +273,35 @@ class MainActivity : Activity() {
             getSharedPreferences("faydrive_ui", MODE_PRIVATE).edit().putString("phone", num).apply()
             showLoading("Mengirim kode ke Telegram kamu…")
             TdEngine.send(TdApi.SetAuthenticationPhoneNumber(num, null), { },
-                { err -> showPhoneScreen(); toast(err) })
+                { err ->
+                    if (err.contains("api_id")) showApiKeyScreen(err) else { showPhoneScreen(); toast(err) }
+                })
         })
         col.addView(space(16))
         col.addView(label("Kode dikirim ke aplikasi Telegram kamu (bukan SMS, kecuali belum punya Telegram). " +
             "Jangan berikan kode itu ke siapa pun, termasuk ke aku.", 13, textMuted))
+        col.addView(space(20))
+        col.addView(ghostButton("🔑  Ganti api_id / api_hash") { resetCredentials() })
         setScreen(sv)
+    }
+
+    /** Keluar, hapus kunci + database lokal, kembali ke layar kunci. */
+    private fun resetCredentials() {
+        showLoading("Membersihkan data login…")
+        TdEngine.logout {
+            Vault.remove(this, "api_id"); Vault.remove(this, "api_hash"); Vault.remove(this, "db_key")
+            thread {
+                File(filesDir, "tdlib").deleteRecursively()
+                File(filesDir, "tdfiles").deleteRecursively()
+                runOnUiThread {
+                    val intent = packageManager.getLaunchIntentForPackage(packageName)
+                    intent?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                    finishAffinity()
+                    Runtime.getRuntime().exit(0)
+                }
+            }
+        }
     }
 
     private fun showCodeScreen() {
@@ -372,7 +399,7 @@ class MainActivity : Activity() {
         hero.addView(label("Penyimpanan tanpa batas*", 21, Color.WHITE, bold = true))
         hero.addView(space(6))
         hero.addView(label("File tersimpan di channel privat & Pesan Tersimpan akun Telegram kamu sendiri. " +
-            "Folder di bawah ini adalah channel tempat kamu jadi admin.", 14, Color.parseColor("#D9F1FF")))
+            "Folder di bawah ini adalah channel & grup privat tempat kamu jadi admin.", 14, Color.parseColor("#D9F1FF")))
         hero.addView(space(8))
         hero.addView(label("*Per file maks 2 GB (4 GB kalau Telegram Premium), sesuai aturan Telegram.",
             12, Color.parseColor("#BFE6FA")))
@@ -423,7 +450,11 @@ class MainActivity : Activity() {
         }
         texts.addView(label(folder.title, 17, textMain, bold = true))
         texts.addView(label(
-            if (folder.isSaved) "Pesan Tersimpan • pribadi" else "Channel privat • ${folder.memberCount} anggota",
+            when {
+                folder.isSaved -> "Pesan Tersimpan • pribadi"
+                folder.isGroup -> "Grup privat • ${folder.memberCount} anggota"
+                else -> "Channel privat • ${folder.memberCount} anggota"
+            },
             13, textMuted))
         row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(label("›", 26, textMuted))
@@ -492,7 +523,7 @@ class MainActivity : Activity() {
         val folder = currentFolder ?: return showHome()
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         wrap.addView(headerBar(folder.title,
-            if (folder.isSaved) "Pesan Tersimpan" else "Channel privat") { showHome() })
+            when { folder.isSaved -> "Pesan Tersimpan"; folder.isGroup -> "Grup privat"; else -> "Channel privat" }) { showHome() })
 
         // pencarian + toggle tampilan
         val tools = LinearLayout(this).apply {
