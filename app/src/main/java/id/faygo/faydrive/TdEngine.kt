@@ -61,6 +61,8 @@ object TdEngine {
     var onMessageContent: ((Long, Long) -> Unit)? = null
 
     @Volatile private var started = false
+    @Volatile var parametersSet = false
+        private set
 
     fun start(ctx: Context) {
         appCtx = ctx.applicationContext
@@ -149,6 +151,9 @@ object TdEngine {
 
     /** Pasang parameter TDLib dengan api_id/api_hash milik pengguna sendiri. */
     fun setParameters(ctx: Context, apiId: Int, apiHash: String, onError: (String) -> Unit) {
+        // TDLib menolak setTdlibParameters kedua ("Unexpected setTdlibParameters").
+        if (parametersSet) return
+        parametersSet = true
         val dbDir = File(ctx.filesDir, "tdlib").apply { mkdirs() }
         val filesDir = File(ctx.filesDir, "tdfiles").apply { mkdirs() }
         // Kunci enkripsi database lokal: dibuat acak sekali, disimpan terenkripsi.
@@ -171,7 +176,10 @@ object TdEngine {
             "Android ${Build.VERSION.RELEASE}",
             "1.0.0"
         )
-        send(params, { /* status otorisasi berikutnya datang lewat update */ }, onError)
+        send(params, { /* status otorisasi berikutnya datang lewat update */ }, { err ->
+            parametersSet = false
+            onError(err)
+        })
     }
 
     fun refreshMe() {

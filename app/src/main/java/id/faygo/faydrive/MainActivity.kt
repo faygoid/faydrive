@@ -46,7 +46,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * FayDrive v1.2.1 — cloud storage pribadi di akun Telegram pengguna sendiri.
+ * FayDrive v1.2.2 — cloud storage pribadi di akun Telegram pengguna sendiri.
  * Glassmorphism, ikon Feather (tanpa emoji), thumbnail, pemutar rapi,
  * unduhan offline di dalam aplikasi, monitor storage, unduh otomatis
  * Wi-Fi/data seluler, edit dokumen (rename/hapus/tentang/suka/pin).
@@ -99,6 +99,7 @@ class MainActivity : Activity() {
     private var filesBox: LinearLayout? = null
     private var mediaOffset = ""
     private var renderLimit = 80
+    private var lastAuthType = ""
 
     private data class Transfer(val label: String, var done: Long, var total: Long, val upload: Boolean)
     private val transfers = mutableMapOf<Int, Transfer>()
@@ -405,6 +406,10 @@ class MainActivity : Activity() {
 
     // ---------- autentikasi ----------
     private fun onAuth(state: TdApi.AuthorizationState) {
+        // Status sama jangan digambar ulang (menghapus isian & memicu error).
+        val type = state.javaClass.simpleName
+        if (type == lastAuthType && screen != "loading") return
+        lastAuthType = type
         when (state) {
             is TdApi.AuthorizationStateWaitTdlibParameters -> {
                 val apiId = Vault.get(this, "api_id")?.toIntOrNull()
@@ -491,8 +496,14 @@ class MainActivity : Activity() {
                     Vault.put(this, "api_id", id)
                     Vault.put(this, "api_hash", hash)
                     showLoading("Menghubungkan ke Telegram…")
+                    lastAuthType = ""
                     TdEngine.setParameters(this, id.toInt(), hash) { err ->
-                        toast(err); showApiKeyScreen()
+                        if (err.contains("Unexpected")) {
+                            // Parameter sudah terpasang: minta status terbaru saja.
+                            TdEngine.start(this)
+                        } else {
+                            toast(err); showApiKeyScreen()
+                        }
                     }
                 }
             }
@@ -1835,7 +1846,7 @@ class MainActivity : Activity() {
         screen = "settings"
         val c = content ?: return
         c.removeAllViews()
-        c.addView(header("Pengaturan", "FayDrive v1.2.1") { showHome() })
+        c.addView(header("Pengaturan", "FayDrive v1.2.2") { showHome() })
         c.addView(spacer(8))
 
         val me = TdEngine.me
