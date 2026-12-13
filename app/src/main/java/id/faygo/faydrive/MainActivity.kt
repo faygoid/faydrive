@@ -3,6 +3,7 @@ package id.faygo.faydrive
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -10,789 +11,1312 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.*
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.GridLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import android.widget.VideoView
 import org.drinkless.tdlib.TdApi
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.concurrent.thread
 
+/**
+ * FayDrive v1.1.0 — cloud storage pribadi di akun Telegram pengguna sendiri.
+ * Glassmorphism, ikon Feather (tanpa emoji), thumbnail, pemutar rapi,
+ * unduhan offline di dalam aplikasi, monitor storage, unduh otomatis
+ * Wi-Fi/data seluler, edit dokumen (rename/hapus/tentang/suka/pin).
+ */
 class MainActivity : Activity() {
 
-    // ---------- tema ----------
-    private var dark = true
-    private val bg get() = if (dark) Color.parseColor("#05070B") else Color.parseColor("#F2F7FC")
-    private val surface get() = if (dark) Color.parseColor("#10151F") else Color.WHITE
-    private val card get() = if (dark) Color.parseColor("#151C2A") else Color.WHITE
-    private val textMain get() = if (dark) Color.WHITE else Color.parseColor("#0B1526")
-    private val textMuted get() = if (dark) Color.parseColor("#93A4BC") else Color.parseColor("#5B6B82")
-    private val accent get() = Color.parseColor("#2AABEE")
-    private val accentDark get() = Color.parseColor("#1B7FB8")
-    private val danger get() = Color.parseColor("#E5484D")
+    private val ink = Color.WHITE
+    private val muted = Color.parseColor("#C9D6EA")
+    private val accent = Color.parseColor("#38BDF8")
+    private val accent2 = Color.parseColor("#818CF8")
+    private val danger = Color.parseColor("#FB7185")
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun gradientColors(): IntArray = when (prefs().getString("tema", "samudra")) {
+        "senja" -> intArrayOf(Color.parseColor("#2B1055"), Color.parseColor("#7597DE"), Color.parseColor("#B24592"))
+        "hutan" -> intArrayOf(Color.parseColor("#0B3D2E"), Color.parseColor("#147D64"), Color.parseColor("#2EC4B6"))
+        else -> intArrayOf(Color.parseColor("#0B1E4B"), Color.parseColor("#155E8A"), Color.parseColor("#1B9AAA"))
+    }
+
+    private fun bgDrawable() = GradientDrawable(GradientDrawable.Orientation.TL_BR, gradientColors())
+
+    private fun glass(radius: Float = 20f, alpha: Int = 34) = GradientDrawable().apply {
+        cornerRadius = dp(radius).toFloat()
+        setColor(Color.argb(alpha, 255, 255, 255))
+        setStroke(dp(1f), Color.argb(70, 255, 255, 255))
+    }
+
+    private fun accentBtn() = GradientDrawable(
+        GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(accent, accent2)).apply {
+        cornerRadius = dp(18f).toFloat()
+    }
+
+    private fun dp(v: Float) = (v * resources.displayMetrics.density).toInt()
+    private fun prefs() = getSharedPreferences("faydrive", Context.MODE_PRIVATE)
 
     private var root: FrameLayout? = null
-    private var progressBar: ProgressBar? = null
-    private var progressText: TextView? = null
-    private var progressBox: LinearLayout? = null
+    private var content: LinearLayout? = null
+    private var banner: LinearLayout? = null
+    private var bannerText: TextView? = null
+    private var bannerBar: ProgressBar? = null
+    private var statusPill: TextView? = null
 
-    // status layar
-    private var folders: List<DriveFolder> = emptyList()
+    private var screen = "loading"
     private var currentFolder: DriveFolder? = null
     private var files: List<DriveFile> = emptyList()
-    private var category = "Semua"
-    private var gridMode = false
     private var lastMessageId = 0L
     private var hasMore = false
-    private var searchQuery = ""
-    private var mediaPlayer: MediaPlayer? = null
+    private var category = "Semua"
+    private var query = ""
+    private var gridMode = false
+    private var filesBox: LinearLayout? = null
 
-    // transfer berjalan: fileId -> (label, ukuran total, untuk unduh simpan ke Downloads?)
-    private data class Transfer(val label: String, val total: Long, val saveName: String?, val mime: String?)
+    private data class Transfer(val label: String, var done: Long, var total: Long, val upload: Boolean)
     private val transfers = mutableMapOf<Int, Transfer>()
     private var pendingPreview: DriveFile? = null
-    private var pendingExternal: DriveFile? = null
+    private var pendingOffline: DriveFile? = null
 
-    companion object { private const val REQ_PICK = 42 }
+    private val thumbBitmaps = mutableMapOf<Int, Bitmap>()
+    private val thumbPending = mutableSetOf<Int>()
+    private var player: MediaPlayer? = null
+    private val uiHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        dark = getSharedPreferences("faydrive_ui", MODE_PRIVATE).getBoolean("dark", true)
-        root = FrameLayout(this)
-        setContentView(root)
-        TdEngine.onAuthState = { state -> onAuthState(state) }
-        TdEngine.onConnection = { updateStatusPill() }
+        gridMode = prefs().getBoolean("grid", false)
+        buildShell()
+        TdEngine.onAuthState = { state -> onAuth(state) }
+        TdEngine.onConnection = { text -> statusPill?.text = text }
         TdEngine.onFileUpdate = { file -> onFileUpdate(file) }
-        TdEngine.onSendSucceeded = {
-            hideProgress(); toast("Upload selesai ✓"); currentFolder?.let { loadFiles(it, reset = true) }
+        TdEngine.onSendSucceeded = { msg ->
+            transfers.values.removeAll { it.upload }
+            refreshBanner()
+            toast("Upload selesai")
+            if (screen == "folder" && currentFolder?.chatId == msg.chatId) loadFolderFiles(keep = true)
         }
-        TdEngine.onSendFailed = { _, msg -> hideProgress(); toast("Upload gagal: $msg") }
+        TdEngine.onSendFailed = { _, err ->
+            transfers.values.removeAll { it.upload }
+            refreshBanner()
+            toast("Upload gagal: $err")
+        }
+        // Realtime: media baru / terhapus / berubah langsung tercermin.
         TdEngine.onNewMessage = { msg ->
-            val f = currentFolder
-            if (f != null && msg.chatId == f.chatId && TdEngine.toDriveFile(msg) != null) {
-                loadFiles(f, reset = true)
-            }
+            if (screen == "folder" && currentFolder?.chatId == msg.chatId &&
+                TdEngine.toDriveFile(msg) != null) loadFolderFiles(keep = true)
+        }
+        TdEngine.onDeleteMessages = { chatId, _ ->
+            if (screen == "folder" && currentFolder?.chatId == chatId) loadFolderFiles(keep = true)
+        }
+        TdEngine.onMessageContent = { chatId, _ ->
+            if (screen == "folder" && currentFolder?.chatId == chatId) loadFolderFiles(keep = true)
         }
         TdEngine.start(this)
-        showLoading("Menyiapkan FayDrive…")
-        // Parameter dipasang saat TDLib meminta (AuthorizationStateWaitTdlibParameters).
     }
 
     override fun onDestroy() {
-        mediaPlayer?.release(); mediaPlayer = null
+        player?.release(); player = null
         super.onDestroy()
     }
 
-    // ---------- kerangka layar ----------
-    private fun setScreen(content: View) {
-        root?.removeAllViews()
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
-        wrap.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
-        // kotak progres transfer (muncul saat upload/download)
-        progressBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(12))
-            background = rounded(surface, 0)
-            visibility = View.GONE
-        }
-        progressText = label("", 13, textMain).apply { setPadding(0, 0, 0, dp(6)) }
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100; progress = 0
-        }
-        progressBox!!.addView(progressText)
-        progressBox!!.addView(progressBar, LinearLayout.LayoutParams(-1, dp(8)))
-        wrap.addView(progressBox, LinearLayout.LayoutParams(-1, -2))
-        root?.addView(wrap, FrameLayout.LayoutParams(-1, -1))
-        if (transfers.isNotEmpty()) progressBox?.visibility = View.VISIBLE
-    }
-
-    private fun rounded(color: Int, radiusDp: Int): GradientDrawable =
-        GradientDrawable().apply { setColor(color); cornerRadius = dp(radiusDp).toFloat() }
-
-    private fun label(text: String, sizeSp: Int, color: Int, bold: Boolean = false): TextView =
-        TextView(this).apply {
-            this.text = text; textSize = sizeSp.toFloat(); setTextColor(color)
-            if (bold) setTypeface(typeface, Typeface.BOLD)
-            setLineSpacing(0f, 1.15f)
-        }
-
-    private fun primaryButton(text: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            this.text = text; textSize = 16f; setTextColor(Color.WHITE)
-            background = rounded(accent, 16); isAllCaps = false
-            minimumHeight = dp(52)
-            setOnClickListener { onClick() }
-        }
-
-    private fun ghostButton(text: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            this.text = text; textSize = 15f; setTextColor(accent)
-            background = rounded(card, 16); isAllCaps = false
-            minimumHeight = dp(48)
-            setOnClickListener { onClick() }
-        }
-
-    private fun input(hint: String, type: Int = InputType.TYPE_CLASS_TEXT): EditText =
-        EditText(this).apply {
-            this.hint = hint; textSize = 16f; setTextColor(textMain)
-            setHintTextColor(textMuted); inputType = type
-            background = rounded(card, 14)
-            setPadding(dp(16), dp(14), dp(16), dp(14)); minimumHeight = dp(52)
-        }
-
-    private fun scrollColumn(): Pair<ScrollView, LinearLayout> {
+    private fun buildShell() {
+        val frame = FrameLayout(this)
+        frame.background = bgDrawable()
+        val scroll = ScrollView(this)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(24))
+            setPadding(dp(18f), dp(22f), dp(18f), dp(110f))
         }
-        val sv = ScrollView(this).apply { addView(col, ViewGroup.LayoutParams(-1, -2)) }
-        return sv to col
+        scroll.addView(col)
+        frame.addView(scroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val b = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glass(18f, 70)
+            setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
+            visibility = View.GONE
+        }
+        bannerText = TextView(this).apply { setTextColor(ink); textSize = 13f }
+        bannerBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8f))
+            lp.topMargin = dp(8f); layoutParams = lp
+        }
+        b.addView(bannerText); b.addView(bannerBar)
+        val blp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        blp.gravity = Gravity.BOTTOM
+        blp.setMargins(dp(14f), 0, dp(14f), dp(16f))
+        frame.addView(b, blp)
+        root = frame; content = col; banner = b
+        setContentView(frame)
     }
 
-    private fun space(h: Int): View = View(this).apply {
-        layoutParams = LinearLayout.LayoutParams(-1, dp(h))
+    private fun text(s: String, size: Float = 15f, color: Int = ink, bold: Boolean = false) =
+        TextView(this).apply {
+            text = s; textSize = size; setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+        }
+
+    private fun spacer(h: Int) = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(1, dp(h.toFloat()))
     }
 
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-
-    private fun showLoading(msg: String) {
-        val (sv, col) = scrollColumn()
-        col.gravity = Gravity.CENTER_HORIZONTAL
-        col.addView(space(120))
-        col.addView(label("☁️", 54, accent).apply { gravity = Gravity.CENTER })
-        col.addView(label("FayDrive", 34, textMain, bold = true).apply { gravity = Gravity.CENTER })
-        col.addView(label("Telegram kamu, cloud kamu.", 15, textMuted).apply { gravity = Gravity.CENTER })
-        col.addView(space(28))
-        col.addView(ProgressBar(this))
-        col.addView(space(14))
-        col.addView(label(msg, 14, textMuted).apply { gravity = Gravity.CENTER })
-        setScreen(sv)
+    private fun iconBtn(icon: String, label: String? = null, onClick: () -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = glass(16f, 42)
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+        row.addView(IconView(this, icon, ink, 20))
+        if (label != null) row.addView(text("  $label", 14f, ink, true))
+        return row
     }
 
-    // ---------- alur login ----------
-    private fun onAuthState(state: TdApi.AuthorizationState) {
+    private fun primaryBtn(icon: String, label: String, onClick: () -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = accentBtn()
+            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnClickListener { onClick() }
+        }
+        row.addView(IconView(this, icon, Color.WHITE, 20))
+        row.addView(text("  $label", 15f, Color.WHITE, true))
+        return row
+    }
+
+    private fun header(title: String, subtitle: String, back: (() -> Unit)?): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        if (back != null) {
+            val b = IconView(this, "chevron-left", ink, 28)
+            b.isClickable = true; b.setOnClickListener { back() }
+            row.addView(b)
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        col.addView(text(title, 24f, ink, true))
+        if (subtitle.isNotEmpty()) col.addView(text(subtitle, 13f, muted))
+        row.addView(col)
+        val pill = text(TdEngine.connectionText, 12f, accent, true).apply {
+            background = glass(14f, 55)
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+        }
+        statusPill = pill
+        row.addView(pill)
+        return row
+    }
+
+    private fun input(hint: String, password: Boolean = false, number: Boolean = false): EditText =
+        EditText(this).apply {
+            this.hint = hint
+            setHintTextColor(Color.argb(160, 255, 255, 255))
+            setTextColor(ink)
+            background = glass(16f, 42)
+            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            inputType = when {
+                password -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                number -> InputType.TYPE_CLASS_NUMBER
+                else -> InputType.TYPE_CLASS_TEXT
+            }
+        }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    private fun fmtSize(bytes: Long): String = when {
+        bytes >= 1_000_000_000 -> String.format(Locale.US, "%.2f GB", bytes / 1e9)
+        bytes >= 1_000_000 -> String.format(Locale.US, "%.1f MB", bytes / 1e6)
+        bytes >= 1_000 -> String.format(Locale.US, "%.1f KB", bytes / 1e3)
+        else -> "$bytes B"
+    }
+
+    private fun fmtDate(sec: Int): String =
+        SimpleDateFormat("d MMM yyyy", Locale("id", "ID")).format(Date(sec * 1000L))
+
+    private fun fmtTime(ms: Int): String {
+        val s = ms / 1000
+        return String.format(Locale.US, "%d:%02d", s / 60, s % 60)
+    }
+
+    private fun kindIcon(kind: DriveFile.Kind) = when (kind) {
+        DriveFile.Kind.PHOTO -> "image"
+        DriveFile.Kind.VIDEO -> "film"
+        DriveFile.Kind.AUDIO -> "music"
+        DriveFile.Kind.ARCHIVE -> "archive"
+        DriveFile.Kind.DOCUMENT -> "file"
+    }
+
+    private fun kindColor(kind: DriveFile.Kind) = when (kind) {
+        DriveFile.Kind.PHOTO -> Color.parseColor("#A78BFA")
+        DriveFile.Kind.VIDEO -> Color.parseColor("#38BDF8")
+        DriveFile.Kind.AUDIO -> Color.parseColor("#34D399")
+        DriveFile.Kind.ARCHIVE -> Color.parseColor("#F472B6")
+        DriveFile.Kind.DOCUMENT -> Color.parseColor("#FBBF24")
+    }
+
+    private fun kindLabel(kind: DriveFile.Kind) = when (kind) {
+        DriveFile.Kind.PHOTO -> "Foto"
+        DriveFile.Kind.VIDEO -> "Video"
+        DriveFile.Kind.AUDIO -> "Audio"
+        DriveFile.Kind.ARCHIVE -> "Arsip"
+        DriveFile.Kind.DOCUMENT -> "Dokumen"
+    }
+
+    private fun displayName(f: DriveFile): String {
+        val local = prefs().getString("rename_${f.chatId}_${f.messageId}", null)
+        if (!local.isNullOrBlank()) return local
+        val cap = f.caption.trim()
+        if (cap.isNotEmpty() && cap.contains('.') && !cap.contains(' ') && cap != f.name) return cap
+        return f.name
+    }
+
+    private fun isFavorite(f: DriveFile) =
+        prefs().getBoolean("fav_${f.chatId}_${f.messageId}", false)
+
+    private fun networkKind(): String {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return "none"
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return "none"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+            else -> "other"
+        }
+    }
+
+    private fun autoAllowed(what: String): Boolean {
+        val net = networkKind()
+        if (net == "none") return false
+        val key = "auto_${if (net == "wifi") "wifi" else "cell"}_$what"
+        val def = when (what) {
+            "thumb" -> true
+            "photo" -> net == "wifi"
+            else -> false
+        }
+        return prefs().getBoolean(key, def)
+    }
+
+    private fun refreshBanner() {
+        val b = banner ?: return
+        if (transfers.isEmpty()) { b.visibility = View.GONE; return }
+        bannerText?.text = transfers.values.joinToString("\n") { t ->
+            val pct = if (t.total > 0) (t.done * 100 / t.total).toInt() else 0
+            "${if (t.upload) "Upload" else "Unduh"} ${t.label}: $pct% (${fmtSize(t.done)} / ${fmtSize(t.total)})"
+        }
+        val done = transfers.values.sumOf { it.done }
+        val total = transfers.values.sumOf { it.total }
+        bannerBar?.progress = if (total > 0) (done * 100 / total).toInt() else 0
+        b.visibility = View.VISIBLE
+    }
+
+    private fun onFileUpdate(file: TdApi.File) {
+        if (thumbPending.contains(file.id) && file.local.isDownloadingCompleted) {
+            thumbPending.remove(file.id)
+            val path = file.local.path
+            if (!path.isNullOrEmpty()) {
+                BitmapFactory.decodeFile(path)?.let { thumbBitmaps[file.id] = it }
+                if (screen == "folder") renderFilesOnly()
+            }
+            return
+        }
+        val t = transfers[file.id] ?: return
+        if (t.upload) {
+            t.done = file.remote.uploadedSize
+            t.total = file.size
+        } else {
+            t.done = file.local.downloadedSize
+            t.total = file.size
+        }
+        refreshBanner()
+        if (!t.upload && file.local.isDownloadingCompleted) {
+            transfers.remove(file.id)
+            refreshBanner()
+            val path = file.local.path
+            pendingOffline?.let { f ->
+                if (f.fileId == file.id && !path.isNullOrEmpty()) {
+                    pendingOffline = null
+                    saveOffline(f, File(path))
+                }
+            }
+            pendingPreview?.let { f ->
+                if (f.fileId == file.id && !path.isNullOrEmpty()) {
+                    pendingPreview = null
+                    showPreview(f.copy(localPath = path))
+                }
+            }
+            if (screen == "folder") renderFilesOnly()
+        }
+    }
+
+    // ---------- autentikasi ----------
+    private fun onAuth(state: TdApi.AuthorizationState) {
         when (state) {
             is TdApi.AuthorizationStateWaitTdlibParameters -> {
                 val apiId = Vault.get(this, "api_id")?.toIntOrNull()
                 val apiHash = Vault.get(this, "api_hash")
-                if (apiId != null && !apiHash.isNullOrBlank()) {
-                    TdEngine.setParameters(this, apiId, apiHash) { showApiKeyScreen(it) }
-                } else showApiKeyScreen(null)
+                if (apiId == null || apiHash.isNullOrBlank()) showApiKeyScreen()
+                else TdEngine.setParameters(this, apiId, apiHash) { err ->
+                    toast(err); showApiKeyScreen()
+                }
             }
-            is TdApi.AuthorizationStateWaitPhoneNumber -> {
-                if (Vault.get(this, "api_id") == null) showApiKeyScreen(null) else showPhoneScreen()
-            }
-            is TdApi.AuthorizationStateWaitCode -> showCodeScreen()
+            is TdApi.AuthorizationStateWaitPhoneNumber -> showPhoneScreen()
+            is TdApi.AuthorizationStateWaitCode -> showCodeScreen(state.codeInfo)
             is TdApi.AuthorizationStateWaitPassword -> showPasswordScreen(state.passwordHint)
             is TdApi.AuthorizationStateWaitRegistration -> showRegisterScreen()
-            is TdApi.AuthorizationStateReady -> showHome()
-            is TdApi.AuthorizationStateLoggingOut -> showLoading("Keluar…")
-            is TdApi.AuthorizationStateClosing -> showLoading("Menutup…")
-            is TdApi.AuthorizationStateClosed -> showLoading("Sesi ditutup. Buka lagi aplikasinya ya.")
-            else -> showLoading("Menyiapkan…")
-        }
-    }
-
-    private fun loginHeader(col: LinearLayout, title: String, sub: String) {
-        col.addView(space(36))
-        col.addView(label("☁️", 46, accent))
-        col.addView(space(10))
-        col.addView(label(title, 30, textMain, bold = true))
-        col.addView(space(6))
-        col.addView(label(sub, 15, textMuted))
-        col.addView(space(26))
-    }
-
-    private fun showApiKeyScreen(error: String?) {
-        val (sv, col) = scrollColumn()
-        loginHeader(col, "FayDrive",
-            "Simpan file di channel Telegram kamu sendiri. Tanpa server lain, tanpa biaya.")
-        col.addView(label("Langkah 1 dari 3 — Kunci aplikasi Telegram kamu", 16, textMain, bold = true))
-        col.addView(space(8))
-        col.addView(label(
-            "FayDrive butuh api_id dan api_hash milikmu sendiri (gratis, sekali buat):\n" +
-            "1. Buka my.telegram.org, login nomor HP kamu\n" +
-            "2. Pilih \"API development tools\"\n" +
-            "3. Isi nama aplikasi bebas, misalnya FayDrive\n" +
-            "4. Salin api_id dan api_hash ke sini\n\n" +
-            "Kunci ini disimpan terenkripsi di HP ini saja, tidak dikirim ke mana-mana selain ke Telegram.",
-            14, textMuted))
-        col.addView(space(16))
-        val idInput = input("api_id (angka)", InputType.TYPE_CLASS_NUMBER)
-        val hashInput = input("api_hash (huruf & angka panjang)")
-        Vault.get(this, "api_id")?.let { idInput.setText(it) }
-        col.addView(idInput); col.addView(space(12)); col.addView(hashInput)
-        if (error != null) {
-            col.addView(space(12))
-            col.addView(label("⚠ $error", 14, danger))
-        }
-        col.addView(space(20))
-        col.addView(primaryButton("Lanjut") {
-            val id = idInput.text.toString().trim().filter { it.isDigit() }.toIntOrNull()
-            val hash = hashInput.text.toString().trim().replace(" ", "").replace("\n", "").lowercase()
-            if (id == null) { toast("api_id harus angka ya, contoh 12345678."); return@primaryButton }
-            if (!hash.matches(Regex("[0-9a-f]{32}"))) {
-                toast("api_hash harus 32 karakter huruf kecil+angka. Yang kamu masukkan ${hash.length} karakter — cek lagi copy-nya dari my.telegram.org ya.")
-                return@primaryButton
+            is TdApi.AuthorizationStateReady -> {
+                TdEngine.refreshMe()
+                showHome()
             }
-            Vault.put(this, "api_id", id.toString())
-            Vault.put(this, "api_hash", hash)
-            showLoading("Menghubungkan ke Telegram…")
-            TdEngine.setParameters(this, id, hash) { err -> showApiKeyScreen(err) }
+            is TdApi.AuthorizationStateClosed -> {
+                if (screen != "apikey") showApiKeyScreen()
+            }
+            else -> showLoading("Menyiapkan Telegram…")
+        }
+    }
+
+    private fun showLoading(msg: String) {
+        screen = "loading"
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(spacer(120))
+        val icon = IconView(this, "cloud", accent, 72)
+        icon.layoutParams = LinearLayout.LayoutParams(dp(72f), dp(72f)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        c.addView(icon)
+        c.addView(text("FayDrive", 34f, ink, true).apply { gravity = Gravity.CENTER })
+        c.addView(text(msg, 14f, muted).apply { gravity = Gravity.CENTER })
+    }
+
+    private fun heroCard(title: String, sub: String): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glass(24f, 46)
+            setPadding(dp(20f), dp(20f), dp(20f), dp(20f))
+        }
+        card.addView(IconView(this, "cloud", accent, 44))
+        card.addView(spacer(8))
+        card.addView(text(title, 26f, ink, true))
+        card.addView(text(sub, 14f, muted))
+        return card
+    }
+
+    private fun showApiKeyScreen() {
+        screen = "apikey"
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(heroCard("FayDrive",
+            "Cloud storage pribadi di akun Telegram kamu sendiri. File tersimpan di channel/grup privatmu, bukan di server orang lain."))
+        c.addView(spacer(18))
+        c.addView(text("Langkah 1 dari 3 — Kunci API Telegram", 16f, ink, true))
+        c.addView(text(
+            "Buka my.telegram.org, masuk, pilih API development tools, lalu buat aplikasi. " +
+            "Salin api_id (angka) dan api_hash (32 huruf/angka) ke sini. Kunci ini hanya tersimpan terenkripsi di HP kamu.",
+            13f, muted))
+        c.addView(spacer(12))
+        val idInput = input("api_id (angka)", number = true)
+        val hashInput = input("api_hash (32 karakter)")
+        Vault.get(this, "api_id")?.let { idInput.setText(it) }
+        c.addView(idInput); c.addView(spacer(10)); c.addView(hashInput); c.addView(spacer(14))
+        c.addView(primaryBtn("key", "Simpan & lanjut") {
+            val id = idInput.text.toString().filter { it.isDigit() }
+            val hash = hashInput.text.toString().replace(Regex("\\s"), "").lowercase()
+            when {
+                id.isBlank() -> toast("api_id masih kosong")
+                hash.length != 32 -> toast("api_hash harus 32 karakter, yang kamu masukkan ${hash.length} karakter. Salin ulang dari my.telegram.org.")
+                !hash.all { it in '0'..'9' || it in 'a'..'f' } ->
+                    toast("api_hash hanya berisi angka dan huruf a-f. Cek lagi salinannya.")
+                else -> {
+                    Vault.put(this, "api_id", id)
+                    Vault.put(this, "api_hash", hash)
+                    showLoading("Menghubungkan ke Telegram…")
+                    TdEngine.setParameters(this, id.toInt(), hash) { err ->
+                        toast(err); showApiKeyScreen()
+                    }
+                }
+            }
         })
-        col.addView(space(12))
-        col.addView(ghostButton("Buka my.telegram.org") {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://my.telegram.org")))
-        })
-        setScreen(sv)
     }
 
     private fun showPhoneScreen() {
-        val (sv, col) = scrollColumn()
-        loginHeader(col, "Masuk dengan Telegram", "Langkah 2 dari 3 — nomor HP akun Telegram kamu.")
-        val phone = input("Nomor HP, contoh +6281234567890", InputType.TYPE_CLASS_PHONE)
-        getSharedPreferences("faydrive_ui", MODE_PRIVATE).getString("phone", null)?.let { phone.setText(it) }
-        col.addView(phone)
-        col.addView(space(20))
-        col.addView(primaryButton("Kirim kode verifikasi") {
-            var num = phone.text.toString().trim().replace(" ", "").replace("-", "")
-            if (num.startsWith("0")) num = "+62" + num.drop(1)
-            if (!num.startsWith("+") || num.length < 9) { toast("Nomornya pakai format +62… ya."); return@primaryButton }
-            getSharedPreferences("faydrive_ui", MODE_PRIVATE).edit().putString("phone", num).apply()
-            showLoading("Mengirim kode ke Telegram kamu…")
-            TdEngine.send(TdApi.SetAuthenticationPhoneNumber(num, null), { },
-                { err ->
-                    if (err.contains("api_id")) showApiKeyScreen(err) else { showPhoneScreen(); toast(err) }
-                })
+        screen = "phone"
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(heroCard("Masuk dengan Telegram",
+            "Langkah 2 dari 3 — nomor HP akun Telegram kamu. Kode verifikasi dikirim Telegram ke aplikasi Telegram kamu."))
+        c.addView(spacer(16))
+        val phone = input("Nomor HP, contoh +62812…")
+        phone.inputType = InputType.TYPE_CLASS_PHONE
+        c.addView(phone); c.addView(spacer(14))
+        c.addView(primaryBtn("smartphone", "Kirim kode verifikasi") {
+            val num = phone.text.toString().replace(Regex("[\\s-]"), "")
+            if (num.length < 9) { toast("Nomor HP belum lengkap"); return@primaryBtn }
+            showLoading("Mengirim kode…")
+            TdEngine.send(TdApi.SetAuthenticationPhoneNumber(num, null), { }, { err ->
+                if (err.contains("api_id") || err.contains("api_hash")) {
+                    toast(err); showApiKeyScreen()
+                } else { toast(err); showPhoneScreen() }
+            })
         })
-        col.addView(space(16))
-        col.addView(label("Kode dikirim ke aplikasi Telegram kamu (bukan SMS, kecuali belum punya Telegram). " +
-            "Jangan berikan kode itu ke siapa pun, termasuk ke aku.", 13, textMuted))
-        col.addView(space(20))
-        col.addView(ghostButton("🔑  Ganti api_id / api_hash") { resetCredentials() })
-        setScreen(sv)
+        c.addView(spacer(12))
+        c.addView(iconBtn("key", "Ganti api_id / api_hash") { confirmResetCredentials() })
     }
 
-    /** Keluar, hapus kunci + database lokal, kembali ke layar kunci. */
+    private fun confirmResetCredentials() {
+        AlertDialog.Builder(this)
+            .setTitle("Ganti api_id / api_hash?")
+            .setMessage("Kunci API dan sesi login di HP ini dihapus, lalu aplikasi mulai ulang. File di Telegram kamu tidak terpengaruh.")
+            .setPositiveButton("Ya, ganti") { _, _ -> resetCredentials() }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
     private fun resetCredentials() {
-        showLoading("Membersihkan data login…")
         TdEngine.logout {
-            Vault.remove(this, "api_id"); Vault.remove(this, "api_hash"); Vault.remove(this, "db_key")
-            thread {
-                File(filesDir, "tdlib").deleteRecursively()
-                File(filesDir, "tdfiles").deleteRecursively()
-                runOnUiThread {
-                    val intent = packageManager.getLaunchIntentForPackage(packageName)
-                    intent?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(intent)
-                    finishAffinity()
-                    Runtime.getRuntime().exit(0)
-                }
-            }
+            Vault.remove(this, "api_id")
+            Vault.remove(this, "api_hash")
+            Vault.remove(this, "db_key")
+            File(filesDir, "tdlib").deleteRecursively()
+            File(filesDir, "tdfiles").deleteRecursively()
+            restartApp()
         }
     }
 
-    private fun showCodeScreen() {
-        val (sv, col) = scrollColumn()
-        loginHeader(col, "Kode verifikasi", "Langkah 3 dari 3 — masukkan kode yang masuk ke Telegram kamu.")
-        val code = input("Kode verifikasi", InputType.TYPE_CLASS_NUMBER)
-        col.addView(code)
-        col.addView(space(20))
-        col.addView(primaryButton("Verifikasi") {
-            val c = code.text.toString().trim()
-            if (c.isEmpty()) { toast("Kodenya belum diisi."); return@primaryButton }
-            showLoading("Memeriksa kode…")
-            TdEngine.send(TdApi.CheckAuthenticationCode(c), { },
-                { err -> showCodeScreen(); toast(err) })
+    private fun restartApp() {
+        val intent = packageManager.getLaunchIntentForPackage(packageName)
+        intent?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        Runtime.getRuntime().exit(0)
+    }
+
+    private fun showCodeScreen(info: TdApi.AuthenticationCodeInfo?) {
+        screen = "code"
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(heroCard("Kode verifikasi",
+            "Langkah 3 dari 3 — kode dikirim ke ${info?.phoneNumber ?: "nomor kamu"} lewat aplikasi Telegram."))
+        c.addView(spacer(16))
+        val code = input("Kode verifikasi", number = true)
+        c.addView(code); c.addView(spacer(14))
+        c.addView(primaryBtn("check", "Verifikasi") {
+            val v = code.text.toString().trim()
+            if (v.isBlank()) { toast("Kode masih kosong"); return@primaryBtn }
+            showLoading("Memverifikasi…")
+            TdEngine.send(TdApi.CheckAuthenticationCode(v), { }, { err -> toast(err); showCodeScreen(info) })
         })
-        setScreen(sv)
     }
 
     private fun showPasswordScreen(hint: String?) {
-        val (sv, col) = scrollColumn()
-        loginHeader(col, "Verifikasi dua langkah",
-            "Akun kamu pakai password tambahan." + if (!hint.isNullOrBlank()) " Petunjuk: $hint" else "")
-        val pass = input("Password verifikasi dua langkah",
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        col.addView(pass)
-        col.addView(space(20))
-        col.addView(primaryButton("Masuk") {
+        screen = "password"
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(heroCard("Verifikasi dua langkah",
+            "Akun kamu memakai password tambahan${if (!hint.isNullOrBlank()) " (petunjuk: $hint)" else ""}."))
+        c.addView(spacer(16))
+        val pw = input("Password dua langkah", password = true)
+        c.addView(pw); c.addView(spacer(14))
+        c.addView(primaryBtn("lock", "Masuk") {
             showLoading("Memeriksa password…")
-            TdEngine.send(TdApi.CheckAuthenticationPassword(pass.text.toString()), { },
-                { err -> showPasswordScreen(hint); toast(err) })
+            TdEngine.send(TdApi.CheckAuthenticationPassword(pw.text.toString()), { },
+                { err -> toast(err); showPasswordScreen(hint) })
         })
-        setScreen(sv)
     }
 
     private fun showRegisterScreen() {
-        val (sv, col) = scrollColumn()
-        loginHeader(col, "Buat akun Telegram", "Nomor ini belum punya akun Telegram. Isi nama kamu.")
+        screen = "register"
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(heroCard("Buat akun Telegram", "Nomor ini belum terdaftar. Isi nama untuk mendaftar."))
+        c.addView(spacer(16))
         val first = input("Nama depan")
         val last = input("Nama belakang (boleh kosong)")
-        col.addView(first); col.addView(space(12)); col.addView(last)
-        col.addView(space(20))
-        col.addView(primaryButton("Daftar & masuk") {
-            if (first.text.isBlank()) { toast("Nama depan wajib diisi."); return@primaryButton }
-            TdEngine.send(TdApi.RegisterUser(first.text.toString().trim(), last.text.toString().trim(), false),
-                { }, { err -> toast(err) })
+        c.addView(first); c.addView(spacer(10)); c.addView(last); c.addView(spacer(14))
+        c.addView(primaryBtn("user", "Daftar") {
+            TdEngine.send(TdApi.RegisterUser(first.text.toString().trim(),
+                last.text.toString().trim(), false), { },
+                { err -> toast(err); showRegisterScreen() })
         })
-        setScreen(sv)
     }
 
-    // ---------- beranda / folder ----------
-    private var statusPill: TextView? = null
-    private fun updateStatusPill() { statusPill?.text = "● ${TdEngine.connectionText}" }
-
-    private fun headerBar(title: String, subtitle: String, back: (() -> Unit)? = null): LinearLayout {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(22), dp(20), dp(10))
-        }
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        if (back != null) {
-            row.addView(label("‹", 34, accent).apply {
-                setPadding(0, 0, dp(14), 0); minimumWidth = dp(44); minimumHeight = dp(44); gravity = Gravity.CENTER
-                setOnClickListener { back() }
-            })
-        }
-        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titles.addView(label(title, 27, textMain, bold = true))
-        titles.addView(label(subtitle, 13, textMuted))
-        row.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
-        statusPill = label("● ${TdEngine.connectionText}", 12, accent).apply {
-            background = rounded(card, 20); setPadding(dp(12), dp(7), dp(12), dp(7))
-        }
-        row.addView(statusPill)
-        bar.addView(row)
-        return bar
-    }
-
+    // ---------- beranda ----------
     private fun showHome() {
+        screen = "home"
         currentFolder = null
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val meName = TdEngine.me?.let { "${it.firstName} ${it.lastName}".trim() } ?: ""
-        wrap.addView(headerBar("FayDrive", if (meName.isBlank()) "Telegram kamu, cloud kamu." else "Halo, $meName 👋"))
-        val (sv, col) = scrollColumn()
-        col.setPadding(dp(20), dp(6), dp(20), dp(20))
-
-        // kartu hero
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(header("FayDrive", "Cloud Telegram kamu", null))
+        c.addView(spacer(14))
+        val me = TdEngine.me
+        val name = listOfNotNull(me?.firstName, me?.lastName).joinToString(" ").ifBlank { "Akun Telegram" }
         val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = glass(22f, 46)
+            setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
+        }
+        hero.addView(IconView(this, "cloud", accent, 40))
+        val hc = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#123A5C"), Color.parseColor("#1B7FB8"), accent)
-            ).apply { cornerRadius = dp(22).toFloat() }
-            setPadding(dp(20), dp(20), dp(20), dp(20))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(dp(14f), 0, 0, 0)
         }
-        hero.addView(label("Penyimpanan tanpa batas*", 21, Color.WHITE, bold = true))
-        hero.addView(space(6))
-        hero.addView(label("File tersimpan di channel privat & Pesan Tersimpan akun Telegram kamu sendiri. " +
-            "Folder di bawah ini adalah channel & grup privat tempat kamu jadi admin.", 14, Color.parseColor("#D9F1FF")))
-        hero.addView(space(8))
-        hero.addView(label("*Per file maks 2 GB (4 GB kalau Telegram Premium), sesuai aturan Telegram.",
-            12, Color.parseColor("#BFE6FA")))
-        col.addView(hero)
-        col.addView(space(22))
-        col.addView(label("Folder saya", 19, textMain, bold = true))
-        col.addView(space(12))
+        hc.addView(text(name, 17f, ink, true))
+        hc.addView(text(
+            if (!me?.usernames?.editableUsername.isNullOrBlank()) "@${me?.usernames?.editableUsername}"
+            else "Tersimpan aman di akun Telegram kamu", 13f, muted))
+        hero.addView(hc)
+        c.addView(hero)
+        c.addView(spacer(14))
 
-        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        listBox.addView(label("Memuat folder dari Telegram…", 14, textMuted))
-        col.addView(listBox)
-        col.addView(space(18))
-        col.addView(primaryButton("＋  Buat folder baru") { showCreateFolderDialog() })
-        col.addView(space(12))
-        col.addView(ghostButton("⚙  Pengaturan") { showSettings() })
-        wrap.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
-        setScreen(wrap)
-
-        TdEngine.loadFolders({ result ->
-            folders = result
-            listBox.removeAllViews()
-            if (result.isEmpty()) {
-                listBox.addView(label("Belum ada folder. Buat folder baru di bawah ini ya.", 14, textMuted))
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val b1 = iconBtn("plus", "Folder baru") { showCreateFolder() }
+        val b2 = iconBtn("download", "Unduhan") { showDownloads() }
+        val b3 = iconBtn("settings", "Pengaturan") { showSettings() }
+        listOf(b1, b2, b3).forEachIndexed { i, b ->
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i > 0) leftMargin = dp(8f)
             }
-            for (folder in result) listBox.addView(folderCard(folder))
-        }, { err ->
+            actions.addView(b)
+        }
+        c.addView(actions)
+        c.addView(spacer(18))
+        c.addView(text("Folder cloud", 17f, ink, true))
+        c.addView(text("Channel & grup privat tempat kamu jadi admin, plus Pesan Tersimpan.", 13f, muted))
+        c.addView(spacer(10))
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        listBox.addView(text("Memuat folder…", 14f, muted))
+        c.addView(listBox)
+
+        TdEngine.loadFolders({ folders ->
+            if (screen != "home") return@loadFolders
             listBox.removeAllViews()
-            listBox.addView(label("Gagal memuat folder: $err", 14, danger))
-            listBox.addView(space(10))
-            listBox.addView(ghostButton("Coba lagi") { showHome() })
-        })
+            if (folders.isEmpty()) {
+                listBox.addView(text("Belum ada folder. Buat folder baru di atas.", 14f, muted))
+            }
+            folders.forEach { folder ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = glass(20f, 40)
+                    setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+                    isClickable = true
+                    setOnClickListener { openFolder(folder) }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(10f)
+                    }
+                }
+                card.addView(IconView(this,
+                    if (folder.isSaved) "bookmark" else "folder", accent, 30))
+                val col = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setPadding(dp(14f), 0, 0, 0)
+                }
+                col.addView(text(folder.title, 16f, ink, true))
+                col.addView(text(when {
+                    folder.isSaved -> "Pesan Tersimpan • pribadi"
+                    folder.isGroup -> "Grup privat • ${folder.memberCount} anggota"
+                    else -> "Channel privat • ${folder.memberCount} anggota"
+                }, 13f, muted))
+                card.addView(col)
+                card.addView(IconView(this, "chevron-right", muted, 22))
+                listBox.addView(card)
+            }
+        }, { err -> toast(err) })
     }
 
-    private fun folderCard(folder: DriveFolder): View {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            background = rounded(card, 18)
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
-            minimumHeight = dp(72)
-            setOnClickListener { openFolder(folder) }
-        }
-        row.addView(label(if (folder.isSaved) "🔖" else "📁", 30, accent).apply {
-            background = rounded(surface, 14); setPadding(dp(12), dp(10), dp(12), dp(10)); gravity = Gravity.CENTER
-        })
-        val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
-        }
-        texts.addView(label(folder.title, 17, textMain, bold = true))
-        texts.addView(label(
-            when {
-                folder.isSaved -> "Pesan Tersimpan • pribadi"
-                folder.isGroup -> "Grup privat • ${folder.memberCount} anggota"
-                else -> "Channel privat • ${folder.memberCount} anggota"
-            },
-            13, textMuted))
-        row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(label("›", 26, textMuted))
-        return row
-    }
-
-    private fun showCreateFolderDialog() {
-        val nameInput = input("Nama folder, contoh: Dokumen Penting")
+    private fun showCreateFolder() {
+        val nameInput = input("Nama folder, contoh: Backup Foto")
         val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0)
-            addView(label("Folder baru dibuat sebagai channel privat Telegram. " +
-                "Hanya kamu yang bisa melihat isinya, kecuali kamu mengundang orang lain lewat aplikasi Telegram.", 14, textMuted))
-            addView(space(14)); addView(nameInput)
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(10f), dp(20f), 0)
+            addView(nameInput)
         }
         AlertDialog.Builder(this)
-            .setTitle("Buat folder baru")
+            .setTitle("Folder baru")
+            .setMessage("Folder dibuat sebagai channel privat di akun Telegram kamu. Hanya kamu yang bisa melihatnya.")
             .setView(box)
             .setPositiveButton("Buat") { _, _ ->
                 val name = nameInput.text.toString().trim()
-                if (name.isEmpty()) { toast("Nama folder belum diisi."); return@setPositiveButton }
-                toast("Membuat folder…")
+                if (name.isBlank()) { toast("Nama folder masih kosong"); return@setPositiveButton }
                 TdEngine.createFolder(name, { folder ->
-                    toast("Folder \"${folder.title}\" jadi ✓")
+                    toast("Folder \"$name\" dibuat")
                     openFolder(folder)
-                }, { err -> toast("Gagal membuat folder: $err") })
+                }, { err -> toast(err) })
             }
             .setNegativeButton("Batal", null)
             .show()
     }
 
-    // ---------- isi folder ----------
+    // ---------- folder ----------
     private fun openFolder(folder: DriveFolder) {
         currentFolder = folder
-        category = "Semua"; searchQuery = ""; files = emptyList()
-        showFiles(loading = true)
-        loadFiles(folder, reset = true)
+        category = "Semua"; query = ""
+        files = emptyList(); lastMessageId = 0; hasMore = false
+        showFolder()
+        loadFolderFiles()
     }
 
-    private fun loadFiles(folder: DriveFolder, reset: Boolean) {
-        if (searchQuery.isNotBlank()) {
-            TdEngine.searchFiles(folder.chatId, searchQuery, { result ->
-                if (currentFolder?.chatId != folder.chatId) return@searchFiles
-                files = result; hasMore = false; showFiles(loading = false)
-            }, { err -> toast("Pencarian gagal: $err"); showFiles(loading = false) })
+    private fun showFolder() {
+        val folder = currentFolder ?: return
+        screen = "folder"
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(header(folder.title, when {
+            folder.isSaved -> "Pesan Tersimpan"
+            folder.isGroup -> "Grup privat"
+            else -> "Channel privat"
+        }) { showHome() })
+        c.addView(spacer(12))
+
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val search = input("Cari file di folder ini…")
+        search.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        search.setText(query)
+        search.setOnEditorActionListener { _, _, _ ->
+            query = search.text.toString().trim()
+            if (query.isBlank()) loadFolderFiles() else searchInFolder()
+            true
+        }
+        searchRow.addView(search)
+        val toggle = iconBtn(if (gridMode) "list" else "grid") {
+            gridMode = !gridMode
+            prefs().edit().putBoolean("grid", gridMode).apply()
+            showFolder(); renderFilesOnly()
+        }
+        toggle.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(8f)
+        }
+        searchRow.addView(toggle)
+        c.addView(searchRow)
+        c.addView(spacer(10))
+
+        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("Semua", "Dokumen", "Foto", "Video", "Audio", "Arsip", "Suka").forEach { cat ->
+            val chip = text(cat, 13f, if (cat == category) Color.WHITE else muted, cat == category).apply {
+                background = if (cat == category) accentBtn() else glass(16f, 36)
+                setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+                isClickable = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = dp(6f)
+                }
+                setOnClickListener { category = cat; showFolder(); renderFilesOnly() }
+            }
+            chips.addView(chip)
+        }
+        val chipScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chips)
+        }
+        c.addView(chipScroll)
+        c.addView(spacer(12))
+
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        filesBox = box
+        c.addView(box)
+        c.addView(spacer(14))
+        c.addView(primaryBtn("upload", "Upload file ke folder ini") { pickFiles() })
+    }
+
+    /** Monitor storage: kapsul warna-warni, kategori terbesar di atas. */
+    private fun storageMonitor(): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glass(20f, 42)
+            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12f)
+            }
+        }
+        val byKind = files.groupBy { it.kind }
+            .map { (kind, list) -> Triple(kind, list.size, list.sumOf { it.size }) }
+            .sortedByDescending { it.third }
+        val totalSize = files.sumOf { it.size }
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(IconView(this, "hard-drive", accent, 20))
+        titleRow.addView(text("  Monitor storage", 15f, ink, true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        titleRow.addView(text("${files.size} media • ${fmtSize(totalSize)}", 13f, muted, true))
+        card.addView(titleRow)
+        card.addView(spacer(10))
+
+        if (totalSize > 0) {
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                background = glass(12f, 30)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(18f))
+            }
+            byKind.forEach { (kind, _, size) ->
+                val seg = View(this).apply {
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(9f).toFloat()
+                        setColor(kindColor(kind))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT,
+                        (size.toFloat() / totalSize).coerceAtLeast(0.02f))
+                }
+                bar.addView(seg)
+            }
+            card.addView(bar)
+            card.addView(spacer(10))
+            byKind.forEach { (kind, count, size) ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(3f), 0, dp(3f))
+                }
+                val dotView = View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(kindColor(kind))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(12f), dp(12f))
+                }
+                row.addView(dotView)
+                row.addView(text("  ${kindLabel(kind)}", 14f, ink, true).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                val pct = if (totalSize > 0) size * 100 / totalSize else 0
+                row.addView(text("$count file • ${fmtSize(size)} • $pct%", 13f, muted))
+                card.addView(row)
+            }
+        } else {
+            card.addView(text("Belum ada media di folder ini.", 13f, muted))
+        }
+        return card
+    }
+
+    private fun loadFolderFiles(keep: Boolean = false) {
+        val folder = currentFolder ?: return
+        if (!keep) renderFilesOnly(loading = true)
+        TdEngine.loadFiles(folder.chatId, 0, 200, { loaded, lastId, more ->
+            if (screen != "folder" || currentFolder?.chatId != folder.chatId) return@loadFiles
+            files = loaded
+            lastMessageId = lastId
+            hasMore = more
+            renderFilesOnly()
+            autoDownloadPass()
+        }, { err -> toast(err) })
+    }
+
+    private fun loadMoreFiles() {
+        val folder = currentFolder ?: return
+        TdEngine.loadFiles(folder.chatId, lastMessageId, 200, { loaded, lastId, more ->
+            val known = files.map { it.messageId }.toSet()
+            files = files + loaded.filter { it.messageId !in known }
+            lastMessageId = lastId
+            hasMore = more
+            renderFilesOnly()
+            autoDownloadPass()
+        }, { err -> toast(err) })
+    }
+
+    private fun searchInFolder() {
+        val folder = currentFolder ?: return
+        renderFilesOnly(loading = true)
+        TdEngine.searchFiles(folder.chatId, query, { loaded ->
+            files = loaded
+            hasMore = false
+            renderFilesOnly()
+        }, { err -> toast(err) })
+    }
+
+    private fun visibleFiles(): List<DriveFile> {
+        val filtered = when (category) {
+            "Dokumen" -> files.filter { it.kind == DriveFile.Kind.DOCUMENT }
+            "Foto" -> files.filter { it.kind == DriveFile.Kind.PHOTO }
+            "Video" -> files.filter { it.kind == DriveFile.Kind.VIDEO }
+            "Audio" -> files.filter { it.kind == DriveFile.Kind.AUDIO }
+            "Arsip" -> files.filter { it.kind == DriveFile.Kind.ARCHIVE }
+            "Suka" -> files.filter { isFavorite(it) }
+            else -> files
+        }
+        // yang dipin selalu di atas
+        return filtered.sortedByDescending { it.isPinned }
+    }
+
+    private fun renderFilesOnly(loading: Boolean = false) {
+        val box = filesBox ?: return
+        if (screen != "folder") return
+        box.removeAllViews()
+        box.addView(storageMonitor())
+        if (loading && files.isEmpty()) {
+            box.addView(text("Memuat media…", 14f, muted))
             return
         }
-        val from = if (reset) 0L else lastMessageId
-        TdEngine.loadFiles(folder.chatId, from, 100, { result, lastId, more ->
-            if (currentFolder?.chatId != folder.chatId) return@loadFiles
-            files = if (reset) result else (files + result).distinctBy { it.messageId }
-            lastMessageId = lastId; hasMore = more
-            showFiles(loading = false)
-        }, { err -> toast("Gagal memuat file: $err"); showFiles(loading = false) })
+        val visible = visibleFiles()
+        if (visible.isEmpty()) {
+            box.addView(text(
+                if (query.isNotBlank()) "Tidak ada file yang cocok dengan \"$query\"."
+                else "Belum ada file di kategori ini. Upload file pertamamu di bawah.",
+                14f, muted))
+            return
+        }
+        if (gridMode) {
+            val grid = GridLayout(this).apply { columnCount = 3 }
+            visible.forEach { f -> grid.addView(gridCell(f)) }
+            box.addView(grid)
+        } else {
+            visible.forEach { f -> box.addView(fileRow(f)) }
+        }
+        if (hasMore && query.isBlank()) {
+            box.addView(spacer(6))
+            box.addView(iconBtn("refresh", "Muat file lebih lama") { loadMoreFiles() })
+        }
     }
 
-    private fun filteredFiles(): List<DriveFile> = when (category) {
-        "Dokumen" -> files.filter { it.kind == DriveFile.Kind.DOCUMENT }
-        "Foto" -> files.filter { it.kind == DriveFile.Kind.PHOTO }
-        "Video" -> files.filter { it.kind == DriveFile.Kind.VIDEO }
-        "Audio" -> files.filter { it.kind == DriveFile.Kind.AUDIO }
-        "Arsip" -> files.filter { it.kind == DriveFile.Kind.ARCHIVE }
-        else -> files
-    }
-
-    private fun showFiles(loading: Boolean) {
-        val folder = currentFolder ?: return showHome()
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        wrap.addView(headerBar(folder.title,
-            when { folder.isSaved -> "Pesan Tersimpan"; folder.isGroup -> "Grup privat"; else -> "Channel privat" }) { showHome() })
-
-        // pencarian + toggle tampilan
-        val tools = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(2), dp(20), dp(8))
+    private fun thumbView(f: DriveFile, sizeDp: Int): View {
+        val frame = FrameLayout(this).apply {
+            background = glass(14f, 38)
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp.toFloat()), dp(sizeDp.toFloat()))
         }
-        val search = input("🔍 Cari file di folder ini…").apply {
-            setText(searchQuery); setSelection(searchQuery.length)
-            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
-            setOnEditorActionListener { _, _, _ ->
-                searchQuery = text.toString().trim()
-                showFiles(loading = true); loadFiles(folder, reset = true); true
-            }
-        }
-        tools.addView(search, LinearLayout.LayoutParams(0, -2, 1f))
-        tools.addView(label(if (gridMode) "☰" else "▦", 24, accent).apply {
-            setPadding(dp(14), dp(10), dp(4), dp(10)); minimumWidth = dp(48); minimumHeight = dp(48); gravity = Gravity.CENTER
-            setOnClickListener { gridMode = !gridMode; showFiles(loading = false) }
-        })
-        wrap.addView(tools)
-
-        // chip kategori
-        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(20), 0, dp(20), dp(10)) }
-        for (cat in listOf("Semua", "Dokumen", "Foto", "Video", "Audio", "Arsip")) {
-            val selected = cat == category
-            chipRow.addView(label(cat, 13, if (selected) Color.WHITE else textMuted, bold = selected).apply {
-                background = rounded(if (selected) accent else card, 20)
-                setPadding(dp(14), dp(9), dp(14), dp(9)); minimumHeight = dp(44); gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) }
-                setOnClickListener { category = cat; showFiles(loading = false) }
+        val bmp = thumbBitmaps[f.thumbFileId]
+            ?: f.thumbLocalPath?.let { BitmapFactory.decodeFile(it) }
+            ?: if (f.kind == DriveFile.Kind.PHOTO) f.localPath?.let { decodeSampled(it, 300) } else null
+        if (bmp != null) {
+            if (f.thumbFileId != 0) thumbBitmaps[f.thumbFileId] = bmp
+            frame.addView(ImageView(this).apply {
+                setImageBitmap(bmp)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             })
-        }
-        wrap.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false; addView(chipRow)
-        })
-
-        val (sv, col) = scrollColumn()
-        col.setPadding(dp(20), dp(4), dp(20), dp(20))
-        val shown = filteredFiles()
-        when {
-            loading -> col.addView(label("Memuat file dari Telegram…", 14, textMuted))
-            shown.isEmpty() -> {
-                col.addView(space(40))
-                col.addView(label("🗂️", 44, accent).apply { gravity = Gravity.CENTER })
-                col.addView(label(
-                    if (searchQuery.isNotBlank()) "Tidak ada file cocok dengan \"$searchQuery\"."
-                    else if (category != "Semua") "Belum ada file kategori $category di folder ini."
-                    else "Folder ini masih kosong.\nUpload file pertamamu lewat tombol di bawah.",
-                    15, textMuted).apply { gravity = Gravity.CENTER })
-            }
-            gridMode -> {
-                var row: LinearLayout? = null
-                shown.forEachIndexed { i, file ->
-                    if (i % 2 == 0) {
-                        row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                        col.addView(row)
-                    }
-                    row!!.addView(fileGridCard(file),
-                        LinearLayout.LayoutParams(0, -2, 1f).apply {
-                            if (i % 2 == 0) rightMargin = dp(10); bottomMargin = dp(12)
-                        })
+            if (f.kind == DriveFile.Kind.VIDEO) {
+                val play = IconView(this, "play", Color.WHITE, 22)
+                play.layoutParams = FrameLayout.LayoutParams(dp(22f), dp(22f)).apply {
+                    gravity = Gravity.CENTER
                 }
-                if (shown.size % 2 == 1) row!!.addView(View(this), LinearLayout.LayoutParams(0, -2, 1f))
+                frame.addView(play)
             }
-            else -> for (file in shown) col.addView(fileRow(file))
+        } else {
+            val icon = IconView(this, kindIcon(f.kind), kindColor(f.kind), (sizeDp * 0.5).toInt())
+            icon.layoutParams = FrameLayout.LayoutParams(
+                dp(sizeDp * 0.5f), dp(sizeDp * 0.5f)).apply { gravity = Gravity.CENTER }
+            frame.addView(icon)
+            maybeFetchThumb(f)
         }
-        if (hasMore && searchQuery.isBlank()) {
-            col.addView(space(8))
-            col.addView(ghostButton("Muat file lebih lama") { loadFiles(folder, reset = false) })
-        }
-        wrap.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
-
-        val bottom = LinearLayout(this).apply { setPadding(dp(20), dp(8), dp(20), dp(18)) }
-        bottom.addView(primaryButton("⬆  Upload file ke folder ini") { pickFile() },
-            LinearLayout.LayoutParams(-1, -2))
-        wrap.addView(bottom)
-        setScreen(wrap)
+        return frame
     }
 
-    private fun kindIcon(file: DriveFile): String = when (file.kind) {
-        DriveFile.Kind.PHOTO -> "🖼️"
-        DriveFile.Kind.VIDEO -> "🎬"
-        DriveFile.Kind.AUDIO -> "🎵"
-        DriveFile.Kind.ARCHIVE -> "🗜️"
-        DriveFile.Kind.DOCUMENT -> if (file.mime == "application/pdf" ||
-            file.name.endsWith(".pdf", true)) "📕" else "📄"
+    private fun maybeFetchThumb(f: DriveFile) {
+        if (f.thumbFileId == 0 || thumbPending.contains(f.thumbFileId)) return
+        if (thumbBitmaps.containsKey(f.thumbFileId)) return
+        if (!autoAllowed("thumb")) return
+        thumbPending.add(f.thumbFileId)
+        TdEngine.downloadThumb(f.thumbFileId) { }
     }
 
-    private fun fileRow(file: DriveFile): View {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            background = rounded(card, 16)
-            setPadding(dp(14), dp(12), dp(8), dp(12))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
-            minimumHeight = dp(68)
-            setOnClickListener { preview(file) }
-        }
-        row.addView(label(kindIcon(file), 26, accent).apply {
-            background = rounded(surface, 12); setPadding(dp(10), dp(8), dp(10), dp(8)); gravity = Gravity.CENTER
-        })
-        val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, dp(6), 0)
-        }
-        texts.addView(label(file.name, 15, textMain, bold = true).apply {
-            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        texts.addView(label("${formatSize(file.size)} • ${formatDate(file.date)}", 12, textMuted))
-        row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(label("⋮", 24, textMuted).apply {
-            setPadding(dp(12), dp(10), dp(12), dp(10)); minimumWidth = dp(48); minimumHeight = dp(48); gravity = Gravity.CENTER
-            setOnClickListener { showFileMenu(file) }
-        })
-        return row
+    private fun decodeSampled(path: String, maxPx: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        var sample = 1
+        while (opts.outWidth / sample > maxPx || opts.outHeight / sample > maxPx) sample *= 2
+        return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
-    private fun fileGridCard(file: DriveFile): View {
-        val box = LinearLayout(this).apply {
+    private fun badges(f: DriveFile): String {
+        val parts = mutableListOf("${fmtSize(f.size)} • ${fmtDate(f.date)}")
+        if (f.isPinned) parts.add("Dipin")
+        if (isFavorite(f)) parts.add("Disukai")
+        if (offlineEntry(f) != null) parts.add("Offline")
+        else if (f.localPath != null) parts.add("Di HP")
+        return parts.joinToString(" • ")
+    }
+
+    private fun fileRow(f: DriveFile): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = glass(18f, 38)
+            setPadding(dp(12f), dp(10f), dp(8f), dp(10f))
+            isClickable = true
+            setOnClickListener { openFile(f) }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8f)
+            }
+        }
+        card.addView(thumbView(f, 56))
+        val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(card, 16)
-            setPadding(dp(14), dp(16), dp(14), dp(14))
-            minimumHeight = dp(132)
-            setOnClickListener { preview(file) }
-            setOnLongClickListener { showFileMenu(file); true }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(dp(12f), 0, dp(4f), 0)
         }
-        box.addView(label(kindIcon(file), 36, accent))
-        box.addView(space(10))
-        box.addView(label(file.name, 14, textMain, bold = true).apply {
-            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+        col.addView(text(displayName(f), 14f, ink, true).apply {
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
         })
-        box.addView(label(formatSize(file.size), 12, textMuted))
-        return box
+        col.addView(text(badges(f), 12f, muted))
+        card.addView(col)
+        val more = IconView(this, "more", muted, 24)
+        more.isClickable = true
+        more.setOnClickListener { showFileMenu(f) }
+        card.addView(more)
+        return card
     }
 
-    private fun showFileMenu(file: DriveFile) {
-        val options = arrayOf("👁  Lihat / putar", "⬇  Unduh ke HP", "↗  Buka dengan aplikasi lain", "🗑  Hapus dari folder")
+    private fun gridCell(f: DriveFile): View {
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glass(16f, 38)
+            setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+            isClickable = true
+            setOnClickListener { openFile(f) }
+            val w = (resources.displayMetrics.widthPixels - dp(36f)) / 3
+            layoutParams = GridLayout.LayoutParams().apply {
+                width = w - dp(6f)
+                setMargins(dp(3f), dp(3f), dp(3f), dp(3f))
+            }
+        }
+        cell.addView(thumbView(f, 92))
+        cell.addView(spacer(6))
+        cell.addView(text(displayName(f), 12f, ink, true).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        cell.addView(text(fmtSize(f.size), 11f, muted))
+        cell.setOnLongClickListener { showFileMenu(f); true }
+        return cell
+    }
+
+    /** Unduh otomatis ala Telegram sesuai pengaturan Wi-Fi/data seluler. */
+    private fun autoDownloadPass() {
+        files.forEach { f ->
+            maybeFetchThumb(f)
+            val what = when (f.kind) {
+                DriveFile.Kind.PHOTO -> "photo"
+                DriveFile.Kind.VIDEO -> "video"
+                else -> "file"
+            }
+            if (f.localPath == null && offlineEntry(f) == null &&
+                !transfers.containsKey(f.fileId) && autoAllowed(what)) {
+                startDownload(f, label = displayName(f))
+            }
+        }
+    }
+
+    private fun startDownload(f: DriveFile, label: String) {
+        transfers[f.fileId] = Transfer(label, 0, f.size, upload = false)
+        refreshBanner()
+        TdEngine.download(f.fileId, { }, { err ->
+            transfers.remove(f.fileId); refreshBanner(); toast(err)
+        })
+    }
+
+    // ---------- menu edit dokumen ----------
+    private fun showFileMenu(f: DriveFile) {
+        val fav = isFavorite(f)
+        val offline = offlineEntry(f) != null
+        val items = arrayOf(
+            "Buka / putar",
+            "Rename",
+            if (fav) "Hapus dari suka" else "Suka",
+            if (f.isPinned) "Lepas pin" else "Pin di folder",
+            if (offline) "Sudah offline — buka Unduhan" else "Unduh untuk offline",
+            "Tentang (path storage)",
+            "Buka dengan aplikasi lain",
+            "Hapus dari folder"
+        )
         AlertDialog.Builder(this)
-            .setTitle(file.name)
-            .setItems(options) { _, which ->
+            .setTitle(displayName(f))
+            .setItems(items) { _, which ->
                 when (which) {
-                    0 -> preview(file)
-                    1 -> downloadToDevice(file)
-                    2 -> openExternal(file)
-                    3 -> confirmDelete(file)
+                    0 -> openFile(f)
+                    1 -> showRename(f)
+                    2 -> {
+                        prefs().edit().putBoolean("fav_${f.chatId}_${f.messageId}", !fav).apply()
+                        toast(if (!fav) "Ditambahkan ke suka" else "Dihapus dari suka")
+                        renderFilesOnly()
+                    }
+                    3 -> TdEngine.pin(f, {
+                        toast(if (f.isPinned) "Pin dilepas" else "File dipin")
+                        loadFolderFiles(keep = true)
+                    }, { err -> toast(err) })
+                    4 -> if (offline) showDownloads() else downloadOffline(f)
+                    5 -> showAbout(f)
+                    6 -> openExternal(f)
+                    7 -> confirmDelete(f)
                 }
             }
             .show()
     }
 
-    private fun confirmDelete(file: DriveFile) {
+    private fun showRename(f: DriveFile) {
+        val nameInput = input("Nama baru")
+        nameInput.setText(displayName(f))
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(10f), dp(20f), 0)
+            addView(nameInput)
+        }
         AlertDialog.Builder(this)
-            .setTitle("Hapus file ini?")
-            .setMessage("\"${file.name}\" akan dihapus dari Telegram untuk semua orang. Tidak bisa dibatalkan.")
-            .setPositiveButton("Hapus") { _, _ ->
-                TdEngine.deleteFile(file, {
-                    files = files.filter { it.messageId != file.messageId }
-                    toast("File dihapus ✓"); showFiles(loading = false)
-                }, { err -> toast("Gagal menghapus: $err") })
+            .setTitle("Rename file")
+            .setMessage("Nama baru disimpan sebagai caption pesan di Telegram, jadi ikut terbaca di aplikasi Telegram juga.")
+            .setView(box)
+            .setPositiveButton("Simpan") { _, _ ->
+                val newName = nameInput.text.toString().trim()
+                if (newName.isBlank()) { toast("Nama masih kosong"); return@setPositiveButton }
+                prefs().edit().putString("rename_${f.chatId}_${f.messageId}", newName).apply()
+                TdEngine.rename(f, newName, {
+                    toast("Nama diganti jadi \"$newName\"")
+                    loadFolderFiles(keep = true)
+                }, {
+                    toast("Nama diganti di aplikasi ini (caption Telegram tidak bisa diubah untuk pesan ini)")
+                    renderFilesOnly()
+                })
             }
             .setNegativeButton("Batal", null)
             .show()
     }
 
-    // ---------- upload ----------
-    private fun pickFile() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-        }
-        startActivityForResult(intent, REQ_PICK)
+    private fun showAbout(f: DriveFile) {
+        val folder = currentFolder
+        val off = offlineEntry(f)
+        val lines = listOf(
+            "Nama: ${displayName(f)}",
+            "Nama asli: ${f.name}",
+            "Jenis: ${kindLabel(f.kind)} (${f.mime})",
+            "Ukuran: ${fmtSize(f.size)}",
+            "Tanggal: ${fmtDate(f.date)}",
+            "Folder: ${folder?.title ?: "-"}",
+            "Path storage Telegram: telegram://chat/${f.chatId}/message/${f.messageId}",
+            "Cache di HP: ${f.localPath ?: "belum diunduh"}",
+            "Offline di aplikasi: ${off?.optString("path") ?: "belum diunduh"}",
+            "Status: ${badges(f)}"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Tentang file")
+            .setMessage(lines.joinToString("\n"))
+            .setPositiveButton("Tutup", null)
+            .show()
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_PICK || resultCode != RESULT_OK || data == null) return
-        val folder = currentFolder ?: return
-        val uris = mutableListOf<Uri>()
-        data.clipData?.let { clip -> for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri) }
-        if (uris.isEmpty()) data.data?.let { uris.add(it) }
-        for (uri in uris) uploadUri(folder, uri)
-    }
-
-    private fun uploadUri(folder: DriveFolder, uri: Uri) {
-        showProgress("Menyiapkan upload…", 0)
-        thread {
-            try {
-                var name = "file"
-                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) name = c.getString(0) ?: name
-                }
-                val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-                val dir = File(cacheDir, "upload").apply { mkdirs() }
-                val dest = File(dir, File(name).name)
-                contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().use { input.copyTo(it) }
-                } ?: throw IllegalStateException("File tidak bisa dibaca")
-                val limitGb = if (TdEngine.me?.isPremium == true) 4L else 2L
-                if (dest.length() > limitGb * 1024 * 1024 * 1024) {
-                    runOnUiThread {
-                        hideProgress()
-                        toast("\"$name\" lebih dari $limitGb GB, melebihi batas Telegram per file.")
-                    }
-                    dest.delete(); return@thread
-                }
-                runOnUiThread {
-                    showProgress("Mengupload $name…", 0)
-                    TdEngine.upload(folder.chatId, dest.absolutePath, name, mime, { msg ->
-                        val sent = TdEngine.toDriveFile(msg)
-                        if (sent != null) {
-                            transfers[sent.fileId] = Transfer("Mengupload $name", dest.length(), null, null)
-                        }
-                    }, { err -> hideProgress(); toast("Upload gagal: $err") })
-                }
-            } catch (e: Exception) {
-                runOnUiThread { hideProgress(); toast("Upload gagal: ${e.message}") }
+    private fun confirmDelete(f: DriveFile) {
+        AlertDialog.Builder(this)
+            .setTitle("Hapus file?")
+            .setMessage("\"${displayName(f)}\" dihapus permanen dari folder Telegram ini. Tidak bisa dikembalikan.")
+            .setPositiveButton("Hapus") { _, _ ->
+                TdEngine.deleteFile(f, {
+                    toast("File dihapus")
+                    files = files.filter { it.messageId != f.messageId }
+                    renderFilesOnly()
+                }, { err -> toast(err) })
             }
-        }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
-    // ---------- download & progres ----------
-    private fun downloadToDevice(file: DriveFile) {
-        if (file.localPath != null && File(file.localPath).exists()) {
-            saveToDownloads(File(file.localPath), file.name, file.mime)
+    // ---------- offline di dalam aplikasi ----------
+    private fun offlineDir() = File(filesDir, "offline").apply { mkdirs() }
+    private fun offlineIndexFile() = File(filesDir, "offline-index.json")
+
+    private fun offlineList(): JSONArray = try {
+        if (offlineIndexFile().exists()) JSONArray(offlineIndexFile().readText()) else JSONArray()
+    } catch (e: Exception) { JSONArray() }
+
+    private fun saveOfflineIndex(arr: JSONArray) {
+        offlineIndexFile().writeText(arr.toString())
+    }
+
+    private fun offlineEntry(f: DriveFile): JSONObject? {
+        val arr = offlineList()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optLong("chatId") == f.chatId && o.optLong("messageId") == f.messageId &&
+                File(o.optString("path")).exists()) return o
+        }
+        return null
+    }
+
+    private fun downloadOffline(f: DriveFile) {
+        if (f.localPath != null && File(f.localPath).exists()) {
+            saveOffline(f, File(f.localPath))
             return
         }
-        transfers[file.fileId] = Transfer("Mengunduh ${file.name}", file.size, file.name, file.mime)
-        showProgress("Mengunduh ${file.name}…", 0)
-        TdEngine.download(file.fileId, { f ->
-            if (f.local.isDownloadingCompleted && f.local.path.isNotBlank()) {
-                transfers.remove(file.fileId); hideProgress()
-                saveToDownloads(File(f.local.path), file.name, file.mime)
-            }
-        }, { err ->
-            transfers.remove(file.fileId); hideProgress(); toast("Unduh gagal: $err")
-        })
+        pendingOffline = f
+        toast("Mengunduh ke dalam aplikasi… lihat progres di bawah")
+        startDownload(f, displayName(f))
     }
 
-    private fun onFileUpdate(file: TdApi.File) {
-        val transfer = transfers[file.id] ?: return
-        val total = if (file.size > 0) file.size else transfer.total
-        val doneBytes = maxOf(file.local.downloadedSize, file.remote.uploadedSize)
-        val pct = if (total > 0) ((doneBytes * 100) / total).toInt().coerceIn(0, 100) else 0
-        val uploading = file.remote.isUploadingActive
-        showProgress(
-            "${transfer.label} — $pct% (${formatSize(doneBytes)} / ${formatSize(total)})", pct)
+    private fun saveOffline(f: DriveFile, source: File) {
+        Thread {
+            try {
+                val safe = displayName(f).replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val dest = File(offlineDir(), "${f.chatId}_${f.messageId}_$safe")
+                source.copyTo(dest, overwrite = true)
+                val arr = offlineList()
+                val kept = JSONArray()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    if (!(o.optLong("chatId") == f.chatId && o.optLong("messageId") == f.messageId)) {
+                        kept.put(o)
+                    }
+                }
+                kept.put(JSONObject().apply {
+                    put("chatId", f.chatId)
+                    put("messageId", f.messageId)
+                    put("name", displayName(f))
+                    put("mime", f.mime)
+                    put("kind", f.kind.name)
+                    put("size", dest.length())
+                    put("date", f.date)
+                    put("path", dest.absolutePath)
+                    put("folder", currentFolder?.title ?: "")
+                })
+                saveOfflineIndex(kept)
+                runOnUiThread {
+                    toast("Tersimpan offline di aplikasi. Buka halaman Unduhan untuk memutar atau menyimpan ke HP.")
+                    if (screen == "folder") renderFilesOnly()
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Gagal menyimpan offline: ${e.message}") }
+            }
+        }.start()
+    }
 
-        val downloadDone = file.local.isDownloadingCompleted && file.local.path.isNotBlank()
-        if (downloadDone && transfer.saveName != null) {
-            transfers.remove(file.id)
-            if (transfers.isEmpty()) hideProgress()
-            saveToDownloads(File(file.local.path), transfer.saveName, transfer.mime ?: "application/octet-stream")
-        } else if (downloadDone && pendingExternal?.fileId == file.id) {
-            transfers.remove(file.id)
-            if (transfers.isEmpty()) hideProgress()
-            val pf = pendingExternal; pendingExternal = null
-            if (pf != null) openExternal(pf.copy(localPath = file.local.path))
-        } else if (downloadDone && pendingPreview?.fileId == file.id) {
-            transfers.remove(file.id)
-            if (transfers.isEmpty()) hideProgress()
-            val pf = pendingPreview; pendingPreview = null
-            if (pf != null) showPreview(pf.copy(localPath = file.local.path))
-        } else if (!uploading && file.remote.isUploadingCompleted) {
-            transfers.remove(file.id)
+    private fun showDownloads() {
+        screen = "downloads"
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(header("Unduhan", "Media offline di dalam aplikasi") {
+            if (currentFolder != null) { showFolder(); renderFilesOnly() } else showHome()
+        })
+        c.addView(spacer(12))
+        val arr = offlineList()
+        if (arr.length() == 0) {
+            c.addView(text("Belum ada unduhan offline. Di folder, ketuk titik tiga pada file lalu pilih \"Unduh untuk offline\".", 14f, muted))
+            return
+        }
+        var total = 0L
+        for (i in 0 until arr.length()) total += arr.optJSONObject(i)?.optLong("size") ?: 0
+        c.addView(text("${arr.length()} file • ${fmtSize(total)} di dalam aplikasi", 13f, muted, true))
+        c.addView(spacer(10))
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val kind = try { DriveFile.Kind.valueOf(o.optString("kind")) }
+                catch (e: Exception) { DriveFile.Kind.DOCUMENT }
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = glass(18f, 38)
+                setPadding(dp(12f), dp(10f), dp(8f), dp(10f))
+                isClickable = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8f)
+                }
+                setOnClickListener { playOffline(o) }
+            }
+            card.addView(IconView(this, kindIcon(kind), kindColor(kind), 30))
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(dp(12f), 0, dp(4f), 0)
+            }
+            col.addView(text(o.optString("name"), 14f, ink, true).apply {
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            col.addView(text(
+                "${fmtSize(o.optLong("size"))} • ${o.optString("folder")} • offline",
+                12f, muted))
+            card.addView(col)
+            val more = IconView(this, "more", muted, 24)
+            more.isClickable = true
+            more.setOnClickListener { offlineMenu(o) }
+            card.addView(more)
+            c.addView(card)
         }
     }
 
-    private fun saveToDownloads(src: File, name: String, mime: String) {
-        thread {
+    private fun offlineMenu(o: JSONObject) {
+        AlertDialog.Builder(this)
+            .setTitle(o.optString("name"))
+            .setItems(arrayOf("Putar / lihat offline", "Simpan ke HP", "Hapus dari aplikasi")) { _, which ->
+                when (which) {
+                    0 -> playOffline(o)
+                    1 -> saveToPhone(File(o.optString("path")), o.optString("name"), o.optString("mime"))
+                    2 -> {
+                        File(o.optString("path")).delete()
+                        val arr = offlineList()
+                        val kept = JSONArray()
+                        for (i in 0 until arr.length()) {
+                            val e = arr.optJSONObject(i) ?: continue
+                            if (e.optString("path") != o.optString("path")) kept.put(e)
+                        }
+                        saveOfflineIndex(kept)
+                        toast("Dihapus dari aplikasi")
+                        showDownloads()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun playOffline(o: JSONObject) {
+        val kind = try { DriveFile.Kind.valueOf(o.optString("kind")) }
+            catch (e: Exception) { DriveFile.Kind.DOCUMENT }
+        val f = DriveFile(
+            o.optLong("messageId"), o.optLong("chatId"), o.optString("name"),
+            o.optString("mime"), o.optLong("size"), o.optInt("date"), 0, kind,
+            o.optString("path"), "")
+        showPreview(f, fromDownloads = true)
+    }
+
+    private fun saveToPhone(source: File, name: String, mime: String) {
+        if (!source.exists()) { toast("File offline tidak ditemukan"); return }
+        Thread {
             try {
                 if (Build.VERSION.SDK_INT >= 29) {
                     val values = ContentValues().apply {
@@ -801,337 +1325,563 @@ class MainActivity : Activity() {
                         put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FayDrive")
                     }
                     val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                        ?: throw IllegalStateException("MediaStore menolak")
+                        ?: throw Exception("tidak bisa membuat file di Download")
                     contentResolver.openOutputStream(uri)?.use { out ->
-                        src.inputStream().use { it.copyTo(out) }
+                        source.inputStream().use { it.copyTo(out) }
                     }
                 } else {
                     val dir = File(Environment.getExternalStoragePublicDirectory(
                         Environment.DIRECTORY_DOWNLOADS), "FayDrive").apply { mkdirs() }
-                    src.copyTo(File(dir, File(name).name), overwrite = true)
+                    source.copyTo(File(dir, name), overwrite = true)
                 }
-                runOnUiThread { toast("Tersimpan di Download/FayDrive/$name ✓") }
+                runOnUiThread { toast("Tersimpan ke HP di Download/FayDrive/$name") }
             } catch (e: Exception) {
-                runOnUiThread { toast("Gagal menyimpan: ${e.message}") }
+                runOnUiThread { toast("Gagal menyimpan ke HP: ${e.message}") }
+            }
+        }.start()
+    }
+
+    // ---------- buka & pemutar ----------
+    private fun openFile(f: DriveFile) {
+        val off = offlineEntry(f)
+        when {
+            off != null -> showPreview(f.copy(localPath = off.optString("path")))
+            f.localPath != null && File(f.localPath).exists() -> showPreview(f)
+            else -> {
+                pendingPreview = f
+                toast("Mengunduh untuk diputar… progres di bawah")
+                startDownload(f, displayName(f))
             }
         }
     }
 
-    private fun showProgress(text: String, pct: Int) {
-        progressBox?.visibility = View.VISIBLE
-        progressText?.text = text
-        progressBar?.progress = pct
-    }
-
-    private fun hideProgress() {
-        if (transfers.isEmpty()) progressBox?.visibility = View.GONE
-    }
-
-    // ---------- preview ----------
-    private fun preview(file: DriveFile) {
-        if (file.localPath != null && File(file.localPath).exists()) { showPreview(file); return }
-        pendingPreview = file
-        transfers[file.fileId] = Transfer("Menyiapkan ${file.name}", file.size, null, null)
-        showProgress("Menyiapkan ${file.name}…", 0)
-        TdEngine.download(file.fileId, { f ->
-            if (f.local.isDownloadingCompleted && f.local.path.isNotBlank()) {
-                transfers.remove(file.fileId); hideProgress(); pendingPreview = null
-                showPreview(file.copy(localPath = f.local.path))
-            }
-        }, { err ->
-            transfers.remove(file.fileId); hideProgress(); pendingPreview = null
-            toast("Gagal menyiapkan file: $err")
+    private fun showPreview(f: DriveFile, fromDownloads: Boolean = false) {
+        screen = "preview"
+        player?.release(); player = null
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(header(displayName(f), "${fmtSize(f.size)} • ${fmtDate(f.date)}") {
+            player?.release(); player = null
+            if (fromDownloads) showDownloads()
+            else { showFolder(); renderFilesOnly() }
         })
-    }
-
-    private fun showPreview(file: DriveFile) {
-        mediaPlayer?.release(); mediaPlayer = null
-        val path = file.localPath ?: return
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        wrap.addView(headerBar(file.name, "${formatSize(file.size)} • ${formatDate(file.date)}") {
-            mediaPlayer?.release(); mediaPlayer = null; showFiles(loading = false)
-        })
-        val (sv, col) = scrollColumn()
-        col.setPadding(dp(20), dp(6), dp(20), dp(20))
-        val ext = file.name.substringAfterLast('.', "").lowercase()
-        when {
-            file.kind == DriveFile.Kind.PHOTO || file.mime.startsWith("image/") -> {
+        c.addView(spacer(14))
+        val path = f.localPath
+        if (path == null || !File(path).exists()) {
+            c.addView(text("File belum terunduh.", 14f, muted))
+            return
+        }
+        val stage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glass(22f, 42)
+            setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
+        }
+        when (f.kind) {
+            DriveFile.Kind.PHOTO -> {
                 val bmp = decodeSampled(path, 1600)
                 if (bmp != null) {
-                    col.addView(ImageView(this).apply {
-                        setImageBitmap(bmp); adjustViewBounds = true
+                    stage.addView(ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        adjustViewBounds = true
                         scaleType = ImageView.ScaleType.FIT_CENTER
-                        background = rounded(card, 16)
-                    }, LinearLayout.LayoutParams(-1, -2))
-                } else col.addView(label("Gambar tidak bisa ditampilkan.", 14, textMuted))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    })
+                } else stage.addView(text("Gambar tidak bisa ditampilkan di sini.", 14f, muted))
             }
-            file.kind == DriveFile.Kind.VIDEO || file.mime.startsWith("video/") -> {
-                val video = VideoView(this).apply {
-                    setVideoPath(path)
-                    setMediaController(MediaController(this@MainActivity).also { it.setAnchorView(this) })
-                    setOnPreparedListener { it.start() }
-                    setOnErrorListener { _, _, _ ->
-                        toast("Video ini tidak bisa diputar di aplikasi, coba buka dengan aplikasi lain."); true
-                    }
-                }
-                col.addView(video, LinearLayout.LayoutParams(-1, dp(420)))
-                col.addView(space(10))
-                col.addView(label("Ketuk video untuk tombol putar/jeda.", 12, textMuted))
-            }
-            file.kind == DriveFile.Kind.AUDIO || file.mime.startsWith("audio/") -> {
-                col.addView(label("🎵", 64, accent).apply { gravity = Gravity.CENTER })
-                col.addView(space(16))
-                val status = label("Siap diputar", 14, textMuted).apply { gravity = Gravity.CENTER }
-                col.addView(status); col.addView(space(16))
-                val playBtn = primaryButton("▶  Putar") { }
-                playBtn.setOnClickListener {
-                    val mp = mediaPlayer
-                    if (mp == null) {
-                        mediaPlayer = MediaPlayer().apply {
-                            setDataSource(path); prepare(); start()
-                            setOnCompletionListener { status.text = "Selesai"; playBtn.text = "▶  Putar lagi" }
-                        }
-                        status.text = "Memutar…"; playBtn.text = "⏸  Jeda"
-                    } else if (mp.isPlaying) {
-                        mp.pause(); status.text = "Jeda"; playBtn.text = "▶  Lanjut"
-                    } else {
-                        mp.start(); status.text = "Memutar…"; playBtn.text = "⏸  Jeda"
-                    }
-                }
-                col.addView(playBtn)
-            }
-            ext == "pdf" || file.mime == "application/pdf" -> showPdf(col, path)
-            ext in setOf("txt", "md", "json", "csv", "log") || file.mime.startsWith("text/") -> {
-                val text = try {
-                    File(path).inputStream().use { String(it.readNBytes(64 * 1024), Charsets.UTF_8) }
-                } catch (e: Exception) { "(tidak bisa dibaca)" }
-                col.addView(label(text, 13, textMain).apply {
-                    background = rounded(card, 14); setPadding(dp(16), dp(16), dp(16), dp(16))
-                    typeface = Typeface.MONOSPACE
-                })
-            }
+            DriveFile.Kind.VIDEO -> stage.addView(videoPlayer(path))
+            DriveFile.Kind.AUDIO -> stage.addView(audioPlayer(path, f))
             else -> {
-                col.addView(space(30))
-                col.addView(label(kindIcon(file), 56, accent).apply { gravity = Gravity.CENTER })
-                col.addView(space(12))
-                col.addView(label("File jenis ini dibuka dengan aplikasi lain di HP kamu.", 15, textMuted)
-                    .apply { gravity = Gravity.CENTER })
+                if (f.mime == "application/pdf") stage.addView(pdfView(path))
+                else if (f.mime.startsWith("text/") || displayName(f).endsWith(".txt")) {
+                    val txt = try { File(path).readText().take(20000) } catch (e: Exception) { "" }
+                    stage.addView(text(txt.ifBlank { "Isi teks kosong." }, 13f, ink))
+                } else {
+                    val icon = IconView(this, kindIcon(f.kind), kindColor(f.kind), 64)
+                    icon.layoutParams = LinearLayout.LayoutParams(dp(64f), dp(64f)).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                    }
+                    stage.addView(icon)
+                    stage.addView(text(
+                        "Pratinjau ${kindLabel(f.kind).lowercase()} dibuka dengan aplikasi lain di HP kamu.",
+                        13f, muted).apply { gravity = Gravity.CENTER })
+                }
             }
         }
-        col.addView(space(22))
-        col.addView(primaryButton("⬇  Unduh ke HP") { downloadToDevice(file) })
-        col.addView(space(12))
-        col.addView(ghostButton("↗  Buka dengan aplikasi lain") { openExternal(file) })
-        col.addView(space(12))
-        col.addView(ghostButton("🗑  Hapus dari folder") { confirmDelete(file) })
-        wrap.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
-        setScreen(wrap)
+        c.addView(stage)
+        c.addView(spacer(14))
+
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val favBtn = iconBtn(if (isFavorite(f)) "heart-fill" else "heart",
+            if (isFavorite(f)) "Disukai" else "Suka") {
+            prefs().edit().putBoolean("fav_${f.chatId}_${f.messageId}", !isFavorite(f)).apply()
+            showPreview(f, fromDownloads)
+        }
+        val pinBtn = iconBtn("pin", if (f.isPinned) "Lepas pin" else "Pin") {
+            TdEngine.pin(f, {
+                toast(if (f.isPinned) "Pin dilepas" else "File dipin")
+                loadFolderFiles(keep = true)
+            }, { err -> toast(err) })
+        }
+        val infoBtn = iconBtn("info", "Tentang") { showAbout(f) }
+        listOf(favBtn, pinBtn, infoBtn).forEachIndexed { i, b ->
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i > 0) leftMargin = dp(8f)
+            }
+            row1.addView(b)
+        }
+        c.addView(row1)
+        c.addView(spacer(10))
+        if (offlineEntry(f) == null && !fromDownloads) {
+            c.addView(primaryBtn("download", "Unduh untuk offline") { downloadOffline(f) })
+            c.addView(spacer(10))
+        }
+        c.addView(iconBtn("external", "Buka dengan aplikasi lain") { openExternal(f) })
+        c.addView(spacer(10))
+        c.addView(iconBtn("edit", "Rename") { showRename(f) })
+        c.addView(spacer(10))
+        c.addView(iconBtn("trash", "Hapus dari folder") { confirmDelete(f) })
     }
 
-    private fun showPdf(col: LinearLayout, path: String) {
+    private fun videoPlayer(path: String): View {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val vv = VideoView(this)
+        vv.setVideoPath(path)
+        vv.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(240f))
+        box.addView(vv)
+
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10f), 0, 0)
+        }
+        val playIcon = FrameLayout(this)
+        var playing = false
+        fun refreshIcon() {
+            playIcon.removeAllViews()
+            playIcon.addView(IconView(this, if (playing) "pause" else "play", ink, 30))
+        }
+        refreshIcon()
+        playIcon.isClickable = true
+        playIcon.setOnClickListener {
+            if (vv.isPlaying) { vv.pause(); playing = false }
+            else { vv.start(); playing = true }
+            refreshIcon()
+        }
+        val timeLabel = text("0:00 / 0:00", 12f, muted)
+        val seek = SeekBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser && vv.duration > 0) vv.seekTo(vv.duration * p / 100)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        controls.addView(playIcon)
+        controls.addView(seek)
+        controls.addView(timeLabel)
+        box.addView(controls)
+
+        vv.setOnPreparedListener { mp ->
+            mp.isLooping = false
+            vv.start(); playing = true; refreshIcon()
+            val tick = object : Runnable {
+                override fun run() {
+                    if (screen != "preview") return
+                    if (vv.duration > 0) {
+                        seek.progress = vv.currentPosition * 100 / vv.duration
+                        timeLabel.text = "${fmtTime(vv.currentPosition)} / ${fmtTime(vv.duration)}"
+                    }
+                    uiHandler.postDelayed(this, 500)
+                }
+            }
+            uiHandler.post(tick)
+        }
+        vv.setOnCompletionListener { playing = false; refreshIcon() }
+        vv.setOnErrorListener { _, _, _ ->
+            toast("Video tidak bisa diputar di sini, coba buka dengan aplikasi lain")
+            true
+        }
+        return box
+    }
+
+    private fun audioPlayer(path: String, f: DriveFile): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val icon = IconView(this, "music", kindColor(DriveFile.Kind.AUDIO), 72)
+        icon.layoutParams = LinearLayout.LayoutParams(dp(72f), dp(72f)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        box.addView(icon)
+        box.addView(spacer(8))
+        box.addView(text(displayName(f), 14f, ink, true).apply { gravity = Gravity.CENTER })
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12f), 0, 0)
+        }
+        val mp = MediaPlayer()
+        player = mp
         try {
-            val fd = android.os.ParcelFileDescriptor.open(File(path),
-                android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+            mp.setDataSource(path)
+            mp.prepare()
+        } catch (e: Exception) {
+            box.addView(text("Audio tidak bisa diputar di sini.", 13f, muted))
+            return box
+        }
+        val playIcon = FrameLayout(this)
+        fun refreshIcon() {
+            playIcon.removeAllViews()
+            playIcon.addView(IconView(this, if (mp.isPlaying) "pause" else "play", ink, 32))
+        }
+        refreshIcon()
+        playIcon.isClickable = true
+        playIcon.setOnClickListener {
+            if (mp.isPlaying) mp.pause() else mp.start()
+            refreshIcon()
+        }
+        val timeLabel = text("0:00 / ${fmtTime(mp.duration)}", 12f, muted)
+        val seek = SeekBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser && mp.duration > 0) mp.seekTo(mp.duration * p / 100)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        controls.addView(playIcon); controls.addView(seek); controls.addView(timeLabel)
+        box.addView(controls)
+        mp.setOnCompletionListener { refreshIcon() }
+        val tick = object : Runnable {
+            override fun run() {
+                if (screen != "preview") return
+                if (mp.duration > 0) {
+                    seek.progress = mp.currentPosition * 100 / mp.duration
+                    timeLabel.text = "${fmtTime(mp.currentPosition)} / ${fmtTime(mp.duration)}"
+                }
+                uiHandler.postDelayed(this, 500)
+            }
+        }
+        uiHandler.post(tick)
+        return box
+    }
+
+    private fun pdfView(path: String): View {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        try {
+            val fd = android.os.ParcelFileDescriptor.open(
+                File(path), android.os.ParcelFileDescriptor.MODE_READ_ONLY)
             val renderer = android.graphics.pdf.PdfRenderer(fd)
             var pageIndex = 0
-            val image = ImageView(this).apply {
-                adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
-                background = rounded(Color.WHITE, 12)
+            val img = ImageView(this).apply {
+                adjustViewBounds = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
-            val pageLabel = label("", 13, textMuted).apply { gravity = Gravity.CENTER }
+            val label = text("", 13f, muted).apply { gravity = Gravity.CENTER }
             fun render() {
                 val page = renderer.openPage(pageIndex)
-                val w = 1080
-                val h = (w.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val bmp = Bitmap.createBitmap(
+                    page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
                 bmp.eraseColor(Color.WHITE)
                 page.render(bmp, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 page.close()
-                image.setImageBitmap(bmp)
-                pageLabel.text = "Halaman ${pageIndex + 1} dari ${renderer.pageCount}"
+                img.setImageBitmap(bmp)
+                label.text = "Halaman ${pageIndex + 1} dari ${renderer.pageCount}"
             }
-            col.addView(image, LinearLayout.LayoutParams(-1, -2))
-            col.addView(space(12))
-            col.addView(pageLabel)
-            col.addView(space(10))
-            val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            nav.addView(ghostButton("‹ Sebelumnya") {
-                if (pageIndex > 0) { pageIndex--; render() }
-            }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(10) })
-            nav.addView(ghostButton("Berikutnya ›") {
-                if (pageIndex < renderer.pageCount - 1) { pageIndex++; render() }
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            col.addView(nav)
             render()
+            val nav = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            nav.addView(iconBtn("chevron-left", "Sebelumnya") {
+                if (pageIndex > 0) { pageIndex--; render() }
+            })
+            nav.addView(label.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            nav.addView(iconBtn("chevron-right", "Berikutnya") {
+                if (pageIndex < renderer.pageCount - 1) { pageIndex++; render() }
+            })
+            box.addView(img); box.addView(spacer(8)); box.addView(nav)
         } catch (e: Exception) {
-            col.addView(label("PDF tidak bisa dibuka di aplikasi (${e.message}). Coba aplikasi lain.", 14, textMuted))
+            box.addView(text("PDF tidak bisa ditampilkan di sini.", 14f, muted))
         }
+        return box
     }
 
-    private fun decodeSampled(path: String, maxDim: Int): Bitmap? {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(path, opts)
-        var sample = 1
-        while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) sample *= 2
-        return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
-    }
-
-    private fun openExternal(file: DriveFile) {
-        if (file.localPath == null || !File(file.localPath).exists()) {
-            toast("Menyiapkan file dulu…")
+    private fun openExternal(f: DriveFile) {
+        val path = offlineEntry(f)?.optString("path") ?: f.localPath
+        if (path == null || !File(path).exists()) {
             pendingPreview = null
-            transfers[file.fileId] = Transfer("Menyiapkan ${file.name}", file.size, null, null)
-            showProgress("Menyiapkan ${file.name}…", 0)
-            TdEngine.download(file.fileId, { f ->
-                if (f.local.isDownloadingCompleted && f.local.path.isNotBlank()) {
-                    transfers.remove(file.fileId); hideProgress()
-                    openExternal(file.copy(localPath = f.local.path))
-                }
-            }, { err -> transfers.remove(file.fileId); hideProgress(); toast("Gagal: $err") })
-            pendingExternal = file
+            toast("Mengunduh dulu, lalu buka lagi dari menu file")
+            startDownload(f, displayName(f))
             return
         }
-        thread {
+        try {
+            val shareDir = File(cacheDir, "share").apply { mkdirs() }
+            val dest = File(shareDir, displayName(f).replace("/", "_"))
+            File(path).copyTo(dest, overwrite = true)
+            val uri = Uri.parse("content://id.faygo.faydrive.share/${Uri.encode(dest.name)}")
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, f.mime.ifBlank { "*/*" })
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Buka dengan"))
+        } catch (e: Exception) {
+            toast("Tidak ada aplikasi untuk membuka file ini")
+        }
+    }
+
+    // ---------- upload ----------
+    private fun pickFiles() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, 42)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 42 || resultCode != RESULT_OK || data == null) return
+        val uris = mutableListOf<Uri>()
+        data.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri)
+        }
+        data.data?.let { if (uris.isEmpty()) uris.add(it) }
+        val folder = currentFolder ?: return
+        uris.forEach { uri -> uploadOne(folder, uri) }
+    }
+
+    private fun uploadOne(folder: DriveFolder, uri: Uri) {
+        Thread {
             try {
-                val dir = File(cacheDir, "share").apply { mkdirs() }
-                val dest = File(dir, File(file.name).name)
-                File(file.localPath).copyTo(dest, overwrite = true)
-                runOnUiThread {
-                    val uri = Uri.Builder().scheme("content")
-                        .authority("id.faygo.faydrive.share")
-                        .appendPath(dest.name).build()
-                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(uri, file.mime.ifBlank { "*/*" })
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                var name = "file"
+                var size = -1L
+                contentResolver.query(uri, null, null, null, null)?.use { cur ->
+                    if (cur.moveToFirst()) {
+                        val ni = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val si = cur.getColumnIndex(OpenableColumns.SIZE)
+                        if (ni >= 0) name = cur.getString(ni) ?: name
+                        if (si >= 0 && !cur.isNull(si)) size = cur.getLong(si)
                     }
-                    try { startActivity(intent) }
-                    catch (e: Exception) { toast("Tidak ada aplikasi untuk membuka file ini.") }
+                }
+                val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+                val premium = TdEngine.me?.isPremium == true
+                val limit = if (premium) 4_000_000_000L else 2_000_000_000L
+                if (size > limit) {
+                    runOnUiThread {
+                        toast("\"$name\" ${fmtSize(size)} melebihi batas Telegram ${fmtSize(limit)}${if (premium) " (Premium)" else ""}")
+                    }
+                    return@Thread
+                }
+                val dir = File(cacheDir, "upload").apply { mkdirs() }
+                val dest = File(dir, name.replace("/", "_"))
+                contentResolver.openInputStream(uri)?.use { input ->
+                    dest.outputStream().use { input.copyTo(it) }
+                } ?: throw Exception("file tidak bisa dibaca")
+                runOnUiThread {
+                    TdEngine.upload(folder.chatId, dest.absolutePath, name, mime, { msg ->
+                        val sent = TdEngine.toDriveFile(msg)
+                        if (sent != null) {
+                            transfers[sent.fileId] = Transfer(name, 0, dest.length(), upload = true)
+                            refreshBanner()
+                        }
+                    }, { err -> toast("Upload \"$name\" gagal: $err") })
                 }
             } catch (e: Exception) {
-                runOnUiThread { toast("Gagal membuka: ${e.message}") }
+                runOnUiThread { toast("Gagal menyiapkan upload: ${e.message}") }
             }
-        }
+        }.start()
     }
 
     // ---------- pengaturan ----------
-    private fun showSettings() {
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        wrap.addView(headerBar("Pengaturan", "Akun, tampilan, dan keamanan") { showHome() })
-        val (sv, col) = scrollColumn()
-        col.setPadding(dp(20), dp(6), dp(20), dp(24))
-
-        val me = TdEngine.me
-        val accountCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; background = rounded(card, 18)
-            setPadding(dp(18), dp(18), dp(18), dp(18))
+    private fun switchRow(icon: String, title: String, sub: String, key: String, def: Boolean): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = glass(16f, 36)
+            setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8f)
+            }
         }
-        accountCard.addView(label("👤 Akun Telegram", 16, textMain, bold = true))
-        accountCard.addView(space(8))
-        accountCard.addView(label(
-            if (me != null) "${me.firstName} ${me.lastName}\n${me.phoneNumber}" +
-                if (me.isPremium) "\nTelegram Premium (batas file 4 GB)" else "\nBatas file 2 GB per file"
-            else "Memuat akun…", 14, textMuted))
-        accountCard.addView(space(8))
-        accountCard.addView(label("Status koneksi: ${TdEngine.connectionText}", 13, accent))
-        col.addView(accountCard)
-        col.addView(space(18))
-
-        col.addView(ghostButton(if (dark) "☀️  Ganti ke mode terang" else "🌙  Ganti ke mode gelap") {
-            dark = !dark
-            getSharedPreferences("faydrive_ui", MODE_PRIVATE).edit().putBoolean("dark", dark).apply()
-            showSettings()
-        })
-        col.addView(space(12))
-        col.addView(ghostButton("🔑  Ganti api_id / api_hash") {
-            AlertDialog.Builder(this)
-                .setTitle("Ganti kunci aplikasi?")
-                .setMessage("Kamu akan keluar dari akun ini di FayDrive. File di Telegram tetap aman.")
-                .setPositiveButton("Keluar & ganti") { _, _ ->
-                    TdEngine.logout {
-                        Vault.remove(this, "api_id"); Vault.remove(this, "api_hash")
-                        showApiKeyScreen(null)
-                    }
-                }
-                .setNegativeButton("Batal", null).show()
-        })
-        col.addView(space(12))
-        col.addView(ghostButton("🚪  Keluar dari akun") {
-            AlertDialog.Builder(this)
-                .setTitle("Keluar dari FayDrive?")
-                .setMessage("Sesi di HP ini diakhiri. File tetap tersimpan di Telegram kamu.")
-                .setPositiveButton("Keluar") { _, _ ->
-                    showLoading("Keluar…")
-                    TdEngine.logout { /* status otorisasi berikutnya menampilkan layar nomor HP */ }
-                }
-                .setNegativeButton("Batal", null).show()
-        })
-        col.addView(space(12))
-        col.addView(Button(this).apply {
-            text = "🧹  Hapus semua data lokal"; textSize = 15f; setTextColor(danger)
-            background = rounded(card, 16); isAllCaps = false; minimumHeight = dp(48)
-            setOnClickListener {
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Hapus semua data lokal?")
-                    .setMessage("Sesi, kunci aplikasi, dan cache di HP ini dihapus. " +
-                        "File di Telegram tidak ikut terhapus. Aplikasi akan dimulai ulang.")
-                    .setPositiveButton("Hapus") { _, _ -> wipeLocalData() }
-                    .setNegativeButton("Batal", null).show()
+        row.addView(IconView(this, icon, accent, 22))
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(dp(12f), 0, dp(8f), 0)
+        }
+        col.addView(text(title, 14f, ink, true))
+        col.addView(text(sub, 12f, muted))
+        row.addView(col)
+        row.addView(Switch(this).apply {
+            isChecked = prefs().getBoolean(key, def)
+            setOnCheckedChangeListener { _, v ->
+                prefs().edit().putBoolean(key, v).apply()
+                if (v && screen == "folder") autoDownloadPass()
             }
         })
-        col.addView(space(24))
-        col.addView(label("Tentang FayDrive 1.0.0", 16, textMain, bold = true))
-        col.addView(space(8))
-        col.addView(label(
-            "FayDrive menyimpan file di channel privat dan Pesan Tersimpan akun Telegram kamu sendiri, " +
-            "lewat TDLib resmi Telegram. Tidak ada server FayDrive; file tidak melewati pihak lain.\n\n" +
-            "• Batas per file: 2 GB (4 GB dengan Telegram Premium)\n" +
-            "• Pakai akunmu sendiri dan patuhi aturan Telegram\n" +
-            "• File yang sangat penting tetap simpan cadangannya di tempat lain\n" +
-            "• Aplikasi independen, tidak berafiliasi dengan Telegram",
-            14, textMuted))
-        wrap.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
-        setScreen(wrap)
+        return row
     }
 
-    private fun wipeLocalData() {
-        TdEngine.logout {
-            Vault.clearAll(this)
-            getSharedPreferences("faydrive_ui", MODE_PRIVATE).edit().clear().apply()
-            thread {
-                File(filesDir, "tdlib").deleteRecursively()
-                File(filesDir, "tdfiles").deleteRecursively()
-                cacheDir.deleteRecursively()
-                runOnUiThread {
-                    val intent = packageManager.getLaunchIntentForPackage(packageName)
-                    intent?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(intent)
-                    finishAffinity()
-                    Runtime.getRuntime().exit(0)
+    private fun sectionTitle(s: String): View = text(s, 16f, ink, true).apply {
+        setPadding(0, dp(14f), 0, dp(8f))
+    }
+
+    private fun showSettings() {
+        screen = "settings"
+        val c = content ?: return
+        c.removeAllViews()
+        c.addView(header("Pengaturan", "FayDrive v1.1.0") { showHome() })
+        c.addView(spacer(8))
+
+        val me = TdEngine.me
+        val account = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glass(20f, 42)
+            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+        }
+        account.addView(text("Akun Telegram", 15f, ink, true))
+        account.addView(text(
+            listOfNotNull(me?.firstName, me?.lastName).joinToString(" ").ifBlank { "-" } +
+            (me?.usernames?.editableUsername?.let { " (@$it)" } ?: "") +
+            if (me?.isPremium == true) " • Premium (upload s.d. 4 GB)" else " • upload s.d. 2 GB",
+            13f, muted))
+        account.addView(text("Status koneksi: ${TdEngine.connectionText}", 13f, accent))
+        account.addView(text("Jaringan sekarang: ${when (networkKind()) {
+            "wifi" -> "Wi-Fi"; "cell" -> "Data seluler"; "none" -> "Tidak ada"; else -> "Lainnya"
+        }}", 13f, muted))
+        c.addView(account)
+
+        c.addView(sectionTitle("Unduh otomatis — Wi-Fi"))
+        c.addView(text("Saat memakai Wi-Fi, media berikut terunduh sendiri seperti di Telegram. Progresnya tetap tampil di bawah layar.", 12f, muted))
+        c.addView(spacer(8))
+        c.addView(switchRow("image", "Thumbnail", "Gambar kecil pratinjau foto & video", "auto_wifi_thumb", true))
+        c.addView(switchRow("image", "Foto", "File foto ukuran penuh", "auto_wifi_photo", true))
+        c.addView(switchRow("film", "Video", "File video ukuran penuh", "auto_wifi_video", false))
+        c.addView(switchRow("file", "File / dokumen", "Dokumen, audio, dan arsip", "auto_wifi_file", false))
+
+        c.addView(sectionTitle("Unduh otomatis — Data seluler"))
+        c.addView(text("Hati-hati kuota: bawaan hanya thumbnail yang terunduh sendiri.", 12f, muted))
+        c.addView(spacer(8))
+        c.addView(switchRow("image", "Thumbnail", "Gambar kecil pratinjau foto & video", "auto_cell_thumb", true))
+        c.addView(switchRow("image", "Foto", "File foto ukuran penuh", "auto_cell_photo", false))
+        c.addView(switchRow("film", "Video", "File video ukuran penuh", "auto_cell_video", false))
+        c.addView(switchRow("file", "File / dokumen", "Dokumen, audio, dan arsip", "auto_cell_file", false))
+
+        c.addView(sectionTitle("Tampilan"))
+        val themes = listOf("samudra" to "Samudra", "senja" to "Senja", "hutan" to "Hutan")
+        val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        themes.forEachIndexed { i, (key, label) ->
+            val active = prefs().getString("tema", "samudra") == key
+            val chip = text(label, 13f, if (active) Color.WHITE else muted, active).apply {
+                background = if (active) accentBtn() else glass(16f, 36)
+                setPadding(dp(14f), dp(9f), dp(14f), dp(9f))
+                gravity = Gravity.CENTER
+                isClickable = true
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (i > 0) leftMargin = dp(8f)
+                }
+                setOnClickListener {
+                    prefs().edit().putString("tema", key).apply()
+                    root?.background = bgDrawable()
+                    showSettings()
                 }
             }
+            themeRow.addView(chip)
         }
+        c.addView(text("Tema kaca (glassmorphism)", 13f, muted))
+        c.addView(spacer(6))
+        c.addView(themeRow)
+        c.addView(spacer(10))
+        c.addView(switchRow("grid", "Tampilan grid", "Daftar file tampil sebagai kotak thumbnail", "grid", false))
+
+        c.addView(sectionTitle("Penyimpanan di HP"))
+        val offArr = offlineList()
+        var offSize = 0L
+        for (i in 0 until offArr.length()) offSize += offArr.optJSONObject(i)?.optLong("size") ?: 0
+        val cacheSize = dirSize(File(filesDir, "tdfiles")) + dirSize(cacheDir)
+        c.addView(text("Offline di aplikasi: ${offArr.length()} file • ${fmtSize(offSize)}", 13f, muted))
+        c.addView(text("Cache Telegram & sementara: ${fmtSize(cacheSize)}", 13f, muted))
+        c.addView(spacer(8))
+        c.addView(iconBtn("download", "Buka halaman Unduhan") { showDownloads() })
+        c.addView(spacer(8))
+        c.addView(iconBtn("trash", "Bersihkan cache") {
+            Thread {
+                cacheDir.deleteRecursively()
+                File(filesDir, "tdfiles").listFiles()?.forEach { it.deleteRecursively() }
+                runOnUiThread { toast("Cache dibersihkan. File offline dan di Telegram tetap aman."); showSettings() }
+            }.start()
+        })
+
+        c.addView(sectionTitle("Akun & keamanan"))
+        c.addView(iconBtn("key", "Ganti api_id / api_hash") { confirmResetCredentials() })
+        c.addView(spacer(8))
+        c.addView(iconBtn("log-out", "Keluar dari akun") {
+            AlertDialog.Builder(this)
+                .setTitle("Keluar?")
+                .setMessage("Sesi Telegram di aplikasi ini ditutup. File di Telegram dan unduhan offline tetap ada.")
+                .setPositiveButton("Keluar") { _, _ ->
+                    TdEngine.logout { restartApp() }
+                }
+                .setNegativeButton("Batal", null)
+                .show()
+        })
+        c.addView(spacer(8))
+        c.addView(iconBtn("trash", "Hapus semua data lokal") {
+            AlertDialog.Builder(this)
+                .setTitle("Hapus data lokal?")
+                .setMessage("Kunci API, sesi, cache, dan unduhan offline di HP ini dihapus. File di Telegram tidak terpengaruh.")
+                .setPositiveButton("Hapus") { _, _ ->
+                    TdEngine.logout {
+                        Vault.remove(this, "api_id")
+                        Vault.remove(this, "api_hash")
+                        Vault.remove(this, "db_key")
+                        File(filesDir, "tdlib").deleteRecursively()
+                        File(filesDir, "tdfiles").deleteRecursively()
+                        offlineDir().deleteRecursively()
+                        offlineIndexFile().delete()
+                        restartApp()
+                    }
+                }
+                .setNegativeButton("Batal", null)
+                .show()
+        })
+
+        c.addView(sectionTitle("Tentang FayDrive"))
+        c.addView(text(
+            "FayDrive menyimpan file di channel/grup privat akun Telegram kamu sendiri — tidak ada server FayDrive. " +
+            "Batas upload mengikuti Telegram: 2 GB, atau 4 GB untuk Premium. " +
+            "Aplikasi mandiri, tidak berafiliasi dengan Telegram. Cadangkan file penting juga di tempat lain.",
+            13f, muted))
+    }
+
+    private fun dirSize(dir: File): Long {
+        if (!dir.exists()) return 0
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (currentFolder != null) {
-            mediaPlayer?.release(); mediaPlayer = null
-            currentFolder = null
-            showHome()
-        } else {
-            super.onBackPressed()
+        when (screen) {
+            "folder" -> showHome()
+            "preview" -> { player?.release(); player = null; showFolder(); renderFilesOnly() }
+            "downloads", "settings" -> showHome()
+            "home" -> super.onBackPressed()
+            else -> super.onBackPressed()
         }
     }
-
-    // ---------- format ----------
-    private fun formatSize(bytes: Long): String {
-        if (bytes <= 0) return "0 B"
-        val units = arrayOf("B", "KB", "MB", "GB", "TB")
-        var value = bytes.toDouble(); var i = 0
-        while (value >= 1024 && i < units.lastIndex) { value /= 1024; i++ }
-        return if (i == 0) "$bytes B" else String.format(Locale.US, "%.1f %s", value, units[i])
-    }
-
-    private fun formatDate(epochSec: Int): String =
-        SimpleDateFormat("d MMM yyyy", Locale("id", "ID")).format(Date(epochSec * 1000L))
 }

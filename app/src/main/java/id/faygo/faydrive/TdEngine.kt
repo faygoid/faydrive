@@ -22,7 +22,10 @@ data class DriveFile(
     val fileId: Int,
     val kind: Kind,
     val localPath: String?,
-    val caption: String
+    val caption: String,
+    val thumbFileId: Int = 0,
+    val thumbLocalPath: String? = null,
+    val isPinned: Boolean = false
 ) {
     enum class Kind { PHOTO, VIDEO, AUDIO, DOCUMENT, ARCHIVE }
 }
@@ -53,6 +56,8 @@ object TdEngine {
     var onSendSucceeded: ((TdApi.Message) -> Unit)? = null
     var onSendFailed: ((TdApi.Message, String) -> Unit)? = null
     var onNewMessage: ((TdApi.Message) -> Unit)? = null
+    var onDeleteMessages: ((Long, LongArray) -> Unit)? = null
+    var onMessageContent: ((Long, Long) -> Unit)? = null
 
     @Volatile private var started = false
 
@@ -92,6 +97,10 @@ object TdEngine {
             is TdApi.UpdateMessageSendFailed ->
                 main.post { onSendFailed?.invoke(update.message, update.error.message ?: "Gagal mengirim") }
             is TdApi.UpdateNewMessage -> main.post { onNewMessage?.invoke(update.message) }
+            is TdApi.UpdateDeleteMessages ->
+                main.post { onDeleteMessages?.invoke(update.chatId, update.messageIds) }
+            is TdApi.UpdateMessageContent ->
+                main.post { onMessageContent?.invoke(update.chatId, update.messageId) }
         }
     }
 
@@ -298,31 +307,37 @@ object TdEngine {
                 val kind = if (ext in archiveExt) DriveFile.Kind.ARCHIVE else DriveFile.Kind.DOCUMENT
                 DriveFile(msg.id, msg.chatId, c.document.fileName.ifBlank { "dokumen" },
                     c.document.mimeType ?: "", c.document.document.size, msg.date,
-                    c.document.document.id, kind, localPath(c.document.document), c.caption?.text ?: "")
+                    c.document.document.id, kind, localPath(c.document.document), c.caption?.text ?: "",
+                    c.document.thumbnail?.file?.id ?: 0, c.document.thumbnail?.file?.let { localPath(it) }, msg.isPinned)
             }
             is TdApi.MessagePhoto -> {
                 val best = c.photo.sizes.maxByOrNull { it.photo.size } ?: return null
+                val thumb = c.photo.sizes.minByOrNull { it.photo.size }
                 val name = c.caption?.text?.ifBlank { null } ?: "foto_${msg.date}.jpg"
                 DriveFile(msg.id, msg.chatId, name, "image/jpeg", best.photo.size, msg.date,
-                    best.photo.id, DriveFile.Kind.PHOTO, localPath(best.photo), c.caption?.text ?: "")
+                    best.photo.id, DriveFile.Kind.PHOTO, localPath(best.photo), c.caption?.text ?: "",
+                    thumb?.photo?.id ?: 0, thumb?.photo?.let { localPath(it) }, msg.isPinned)
             }
             is TdApi.MessageVideo -> {
                 val name = c.video.fileName.ifBlank { c.caption?.text ?: "video_${msg.date}.mp4" }
                 DriveFile(msg.id, msg.chatId, name, c.video.mimeType ?: "video/mp4",
                     c.video.video.size, msg.date, c.video.video.id,
-                    DriveFile.Kind.VIDEO, localPath(c.video.video), c.caption?.text ?: "")
+                    DriveFile.Kind.VIDEO, localPath(c.video.video), c.caption?.text ?: "",
+                    c.video.thumbnail?.file?.id ?: 0, c.video.thumbnail?.file?.let { localPath(it) }, msg.isPinned)
             }
             is TdApi.MessageAudio -> {
                 val name = c.audio.fileName.ifBlank { c.caption?.text ?: "audio_${msg.date}.mp3" }
                 DriveFile(msg.id, msg.chatId, name, c.audio.mimeType ?: "audio/mpeg",
                     c.audio.audio.size, msg.date, c.audio.audio.id,
-                    DriveFile.Kind.AUDIO, localPath(c.audio.audio), c.caption?.text ?: "")
+                    DriveFile.Kind.AUDIO, localPath(c.audio.audio), c.caption?.text ?: "",
+                    c.audio.albumCoverThumbnail?.file?.id ?: 0, c.audio.albumCoverThumbnail?.file?.let { localPath(it) }, msg.isPinned)
             }
             is TdApi.MessageAnimation -> {
                 val name = c.animation.fileName.ifBlank { "animasi_${msg.date}.gif" }
                 DriveFile(msg.id, msg.chatId, name, c.animation.mimeType ?: "image/gif",
                     c.animation.animation.size, msg.date, c.animation.animation.id,
-                    DriveFile.Kind.PHOTO, localPath(c.animation.animation), c.caption?.text ?: "")
+                    DriveFile.Kind.PHOTO, localPath(c.animation.animation), c.caption?.text ?: "",
+                    c.animation.thumbnail?.file?.id ?: 0, c.animation.thumbnail?.file?.let { localPath(it) }, msg.isPinned)
             }
             is TdApi.MessageVoiceNote -> {
                 DriveFile(msg.id, msg.chatId, "suara_${msg.date}.ogg", c.voiceNote.mimeType ?: "audio/ogg",
@@ -331,6 +346,24 @@ object TdEngine {
             }
             else -> null
         }
+    }
+
+    fun pin(file: DriveFile, onOk: () -> Unit, onError: (String) -> Unit) {
+        if (file.isPinned) {
+            send(TdApi.UnpinChatMessage(file.chatId, file.messageId), { onOk() }, onError)
+        } else {
+            send(TdApi.PinChatMessage(file.chatId, file.messageId, true, false), { onOk() }, onError)
+        }
+    }
+
+    /** Ganti nama = edit caption pesan (nama berkas asli di Telegram tidak bisa diubah). */
+    fun rename(file: DriveFile, newName: String, onOk: () -> Unit, onError: (String) -> Unit) {
+        send(TdApi.EditMessageCaption(file.chatId, file.messageId, null,
+            TdApi.FormattedText(newName, emptyArray()), false), { onOk() }, onError)
+    }
+
+    fun downloadThumb(fileId: Int, onOk: (TdApi.File) -> Unit) {
+        send(TdApi.DownloadFile(fileId, 16, 0, 0, false), onOk, { })
     }
 
     private fun localPath(f: TdApi.File): String? =
